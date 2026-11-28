@@ -13,6 +13,8 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<!-- DeviceKey: whitelist of keys an advisor may press (AgentActionSanitizer). -->
+		<ProjectReference Include="..\AutoGameKit.Device\AutoGameKit.Device.csproj" />
 		<ProjectReference Include="..\AutoGameKit.Vision\AutoGameKit.Vision.csproj" />
 		<ProjectReference Include="..\AutoGameKit.Qdrant.Hosting\AutoGameKit.Qdrant.Hosting.csproj" />
 	</ItemGroup>

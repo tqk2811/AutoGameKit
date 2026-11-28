@@ -38,24 +38,28 @@ public sealed class ProcessRunner : IProcessRunner
         try
         {
             if (spec.StandardInput is not null)
-                await process.StandardInput.WriteAsync(spec.StandardInput.AsMemory(), timeout.Token).ConfigureAwait(false);
-            process.StandardInput.Close();
+            {
+                try
+                {
+                    await process.StandardInput.WriteAsync(spec.StandardInput.AsMemory(), timeout.Token).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                    // The child closed its stdin early (it does not read it, or read enough): not an error,
+                    // the process keeps running and its exit code is what matters.
+                }
+            }
+
+            CloseStandardInput(process);
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException)
+        catch (OperationCanceledException)
         {
+            // Only timeout and cancellation kill the child.
             Kill(process);
             if (cancellationToken.IsCancellationRequested)
                 throw new OperationCanceledException(cancellationToken);
-            if (ex is IOException && !timeout.IsCancellationRequested)
-            {
-                // Child closed stdin early (exited): wait normally for its exit code.
-                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                timedOut = true;
-            }
+            timedOut = true;
         }
 
         string output = await stdout.ConfigureAwait(false);
@@ -67,6 +71,18 @@ public sealed class ProcessRunner : IProcessRunner
             StandardError = error,
             TimedOut = timedOut,
         };
+    }
+
+    private static void CloseStandardInput(Process process)
+    {
+        try
+        {
+            process.StandardInput.Close();
+        }
+        catch (IOException)
+        {
+            // Flushing into a pipe the child already closed.
+        }
     }
 
     private static void Kill(Process process)

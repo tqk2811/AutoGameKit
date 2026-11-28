@@ -53,7 +53,7 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor
                 return VisionAdvice.Failed(Name, $"Claude API HTTP {(int)response.StatusCode}: {Truncate(ReadErrorMessage(body))}");
             }
 
-            return ParseResponse(body, request.Context);
+            return ParseResponse(body, request);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -115,7 +115,7 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor
         return message;
     }
 
-    internal VisionAdvice ParseResponse(string body, SituationContext context)
+    internal VisionAdvice ParseResponse(string body, VisionAdviceRequest request)
     {
         try
         {
@@ -137,7 +137,7 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor
                 }
             }
 
-            return AdviceResponseParser.Parse(Name, text.ToString(), context);
+            return AdviceResponseParser.Parse(Name, text.ToString(), request);
         }
         catch (JsonException ex)
         {

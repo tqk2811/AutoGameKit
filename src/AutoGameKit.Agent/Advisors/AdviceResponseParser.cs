@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AutoGameKit.Agent.Actions;
 using AutoGameKit.Agent.Enums;
 using AutoGameKit.Agent.Models;
 
@@ -6,12 +7,18 @@ namespace AutoGameKit.Agent.Advisors;
 
 /// <summary>
 /// Turns the model's JSON answer (see <see cref="AdvicePrompt.ResponseSchemaJson"/>) into a <see cref="VisionAdvice"/>:
-/// tolerates a code fence or text around the object, converts pixel coordinates to 0..1, drops unusable actions.
+/// tolerates a code fence or text around the object, converts pixel coordinates to 0..1, then runs the actions
+/// through <see cref="AgentActionSanitizer"/> (count, waits, keys, text, jump targets) and cuts the explanation.
 /// </summary>
 public static class AdviceResponseParser
 {
-    public static VisionAdvice Parse(string advisorName, string? modelText, SituationContext context)
+    /// <param name="request">Screen size (pixel to 0..1) and <see cref="VisionAdviceRequest.AvailableNodes"/> (allowed jump targets).</param>
+    /// <param name="sanitizer">Null = <see cref="AgentActionSanitizer.Default"/>.</param>
+    public static VisionAdvice Parse(string advisorName, string? modelText, VisionAdviceRequest request, AgentActionSanitizer? sanitizer = null)
     {
+        ArgumentNullException.ThrowIfNull(request);
+        sanitizer ??= AgentActionSanitizer.Default;
+        SituationContext context = request.Context;
         string? json = ExtractJsonObject(modelText);
         if (json is null)
             return VisionAdvice.Failed(advisorName, "Advisor answer contains no JSON object.");
@@ -21,18 +28,20 @@ public static class AdviceResponseParser
             using JsonDocument document = JsonDocument.Parse(json);
             JsonElement root = document.RootElement;
             string status = GetString(root, "status") ?? string.Empty;
-            string? explanation = GetString(root, "explanation");
+            string? explanation = sanitizer.TrimExplanation(GetString(root, "explanation"));
 
-            var actions = new List<AgentAction>();
+            var parsed = new List<AgentAction>();
             if (root.TryGetProperty("actions", out JsonElement array) && array.ValueKind == JsonValueKind.Array)
             {
                 foreach (JsonElement item in array.EnumerateArray())
                 {
                     AgentAction? action = ParseAction(item, context);
                     if (action is not null)
-                        actions.Add(action);
+                        parsed.Add(action);
                 }
             }
+
+            IReadOnlyList<AgentAction> actions = sanitizer.Sanitize(parsed, request.AvailableNodes);
 
             if (status.Equals("give_up", StringComparison.OrdinalIgnoreCase))
                 return new VisionAdvice { Status = VisionAdviceStatus.GaveUp, AdvisorName = advisorName, Explanation = explanation };
@@ -79,7 +88,8 @@ public static class AdviceResponseParser
         if (kind is null)
             return null;
 
-        var action = new AgentAction
+        // Unusable actions (missing coordinates, unknown key...) are dropped by the sanitizer.
+        return new AgentAction
         {
             Kind = kind.Value,
             X = Normalize(GetNumber(item, "x"), context.ScreenWidth),
@@ -91,18 +101,6 @@ public static class AdviceResponseParser
             Text = GetString(item, "text"),
             NodeId = GetString(item, "node_id"),
         };
-
-        bool usable = action.Kind switch
-        {
-            AgentActionKind.Tap => action.X is not null && action.Y is not null,
-            AgentActionKind.Swipe => action.X is not null && action.Y is not null && action.X2 is not null && action.Y2 is not null,
-            AgentActionKind.Key => !string.IsNullOrEmpty(action.Key),
-            AgentActionKind.Text => action.Text is not null,
-            AgentActionKind.Wait => action.DurationMs is not null,
-            AgentActionKind.JumpToNode => !string.IsNullOrEmpty(action.NodeId),
-            _ => true,
-        };
-        return usable ? action : null;
     }
 
     private static double? Normalize(double? pixels, int size)

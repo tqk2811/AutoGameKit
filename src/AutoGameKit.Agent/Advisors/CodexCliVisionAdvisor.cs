@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using AutoGameKit.Agent.Actions;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
 using AutoGameKit.Agent.Processes;
@@ -23,7 +24,7 @@ public sealed record CodexCliOptions
 /// <c>codex exec --skip-git-repo-check --sandbox read-only --image &lt;png&gt; --output-last-message &lt;file&gt; [-m M] -</c>,
 /// prompt on stdin (<c>-</c>), answer read from the last-message file (stdout as fallback).
 /// <para>
-/// NOT verified on a real Codex install (codex was not present on the dev machine): flags follow the Codex CLI
+/// NOT verified on a real Codex install (codex was still not on PATH when this was re-checked): flags follow the Codex CLI
 /// documentation of <c>codex exec</c> (<c>-i/--image</c>, <c>-o/--output-last-message</c>, <c>-s/--sandbox</c>,
 /// <c>--skip-git-repo-check</c>, prompt <c>-</c> = stdin). Check <c>codex exec --help</c> before relying on it.
 /// </para>
@@ -32,11 +33,14 @@ public sealed class CodexCliVisionAdvisor : IVisionAdvisor
 {
     private readonly IProcessRunner _runner;
     private readonly CodexCliOptions _options;
+    private readonly AgentActionSanitizer _sanitizer;
 
-    public CodexCliVisionAdvisor(IProcessRunner runner, CodexCliOptions? options = null)
+    /// <param name="sanitizer">Null = <see cref="AgentActionSanitizer.Default"/>.</param>
+    public CodexCliVisionAdvisor(IProcessRunner runner, CodexCliOptions? options = null, AgentActionSanitizer? sanitizer = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _options = options ?? new CodexCliOptions();
+        _sanitizer = sanitizer ?? AgentActionSanitizer.Default;
     }
 
     public string Name => "codex-cli";
@@ -73,16 +77,16 @@ public sealed class CodexCliVisionAdvisor : IVisionAdvisor
         }
 
         string? lastMessage = File.Exists(lastMessagePath) ? await File.ReadAllTextAsync(lastMessagePath, cancellationToken).ConfigureAwait(false) : null;
-        return ParseOutput(result, lastMessage, request.Context);
+        return ParseOutput(result, lastMessage, request);
     }
 
-    internal VisionAdvice ParseOutput(ProcessResult result, string? lastMessage, SituationContext context)
+    internal VisionAdvice ParseOutput(ProcessResult result, string? lastMessage, VisionAdviceRequest request)
     {
         if (result.TimedOut)
             return VisionAdvice.Failed(Name, $"codex did not finish within {_options.Timeout.TotalSeconds:0} s.");
         if (result.ExitCode != 0)
             return VisionAdvice.Failed(Name, $"codex exited with {result.ExitCode}: {Tail(result.StandardError)}");
-        return AdviceResponseParser.Parse(Name, string.IsNullOrWhiteSpace(lastMessage) ? result.StandardOutput : lastMessage, context);
+        return AdviceResponseParser.Parse(Name, string.IsNullOrWhiteSpace(lastMessage) ? result.StandardOutput : lastMessage, request, _sanitizer);
     }
 
     private static string Tail(string text) => text.Length <= 500 ? text.Trim() : "..." + text[^500..].Trim();

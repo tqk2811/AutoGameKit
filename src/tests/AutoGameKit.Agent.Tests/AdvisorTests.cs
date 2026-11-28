@@ -30,7 +30,7 @@ public sealed class AdviceResponseParserTests
     [Fact]
     public void Parse_FencedAnswer_NormalisesCoordinates()
     {
-        VisionAdvice advice = AdviceResponseParser.Parse("t", "Sure:\n```json\n" + AdvisorTestData.ResolvedJson + "\n```", AdvisorTestData.Context);
+        VisionAdvice advice = AdviceResponseParser.Parse("t", "Sure:\n```json\n" + AdvisorTestData.ResolvedJson + "\n```", AdvisorTestData.Request());
         Assert.Equal(VisionAdviceStatus.Resolved, advice.Status);
         Assert.Equal("close the popup", advice.Explanation);
         Assert.Equal(new AgentAction { Kind = AgentActionKind.Tap, X = 0.5, Y = 0.2 }, advice.Actions[0]);
@@ -40,7 +40,7 @@ public sealed class AdviceResponseParserTests
     [Fact]
     public void Parse_GiveUp()
     {
-        VisionAdvice advice = AdviceResponseParser.Parse("t", """{"status":"give_up","explanation":"payment screen","actions":[]}""", AdvisorTestData.Context);
+        VisionAdvice advice = AdviceResponseParser.Parse("t", """{"status":"give_up","explanation":"payment screen","actions":[]}""", AdvisorTestData.Request());
         Assert.Equal(VisionAdviceStatus.GaveUp, advice.Status);
         Assert.Equal("payment screen", advice.Explanation);
     }
@@ -50,19 +50,19 @@ public sealed class AdviceResponseParserTests
     [InlineData("{not json}")]
     [InlineData("""{"status":"maybe","actions":[]}""")]
     public void Parse_Garbage_Fails(string text)
-        => Assert.Equal(VisionAdviceStatus.Failed, AdviceResponseParser.Parse("t", text, AdvisorTestData.Context).Status);
+        => Assert.Equal(VisionAdviceStatus.Failed, AdviceResponseParser.Parse("t", text, AdvisorTestData.Request()).Status);
 
     [Fact]
     public void Parse_DropsUnusableActions_ResolvedWithoutActionsBecomesGiveUp()
     {
-        VisionAdvice advice = AdviceResponseParser.Parse("t", """{"status":"resolved","explanation":"x","actions":[{"kind":"tap","x":null,"y":3},{"kind":"fly"}]}""", AdvisorTestData.Context);
+        VisionAdvice advice = AdviceResponseParser.Parse("t", """{"status":"resolved","explanation":"x","actions":[{"kind":"tap","x":null,"y":3},{"kind":"fly"}]}""", AdvisorTestData.Request());
         Assert.Equal(VisionAdviceStatus.GaveUp, advice.Status);
     }
 
     [Fact]
     public void Parse_ClampsOutOfScreenCoordinates()
     {
-        VisionAdvice advice = AdviceResponseParser.Parse("t", """{"status":"resolved","explanation":"","actions":[{"kind":"swipe","x":-10,"y":0,"x2":5000,"y2":250,"duration_ms":300}]}""", AdvisorTestData.Context);
+        VisionAdvice advice = AdviceResponseParser.Parse("t", """{"status":"resolved","explanation":"","actions":[{"kind":"swipe","x":-10,"y":0,"x2":5000,"y2":250,"duration_ms":300}]}""", AdvisorTestData.Request());
         Assert.Equal(new AgentAction { Kind = AgentActionKind.Swipe, X = 0, Y = 0, X2 = 1, Y2 = 0.5, DurationMs = 300 }, advice.Actions[0]);
     }
 }
@@ -178,7 +178,15 @@ public sealed class CliAdvisorTests
 
         Assert.Equal(VisionAdviceStatus.Resolved, advice.Status);
         Assert.Equal("claude", runner.Spec!.FileName);
-        Assert.Equal(["-p", "--output-format", "json", "--allowedTools", "Read"], runner.Spec.Arguments.Take(5).ToArray());
+        string[] args = runner.Spec.Arguments.ToArray();
+        Assert.Equal(["-p", "--output-format", "json"], args.Take(3).ToArray());
+        Assert.Contains("--safe-mode", args);
+        Assert.Contains("--strict-mcp-config", args);
+        Assert.Contains("--no-session-persistence", args);
+        Assert.Equal("Read", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Equal("Read", args[Array.IndexOf(args, "--allowedTools") + 1]);
+        Assert.Equal("Bash,Write,Edit,WebFetch,WebSearch", args[Array.IndexOf(args, "--disallowedTools") + 1]);
+        Assert.Equal("dontAsk", args[Array.IndexOf(args, "--permission-mode") + 1]);
         Assert.Equal(["--model", "sonnet"], runner.Spec.Arguments.TakeLast(2).ToArray());
         Assert.False(File.Exists(seenImage));
     }
@@ -187,9 +195,9 @@ public sealed class CliAdvisorTests
     public void ClaudeCli_ErrorEnvelopeAndTimeout_Fail()
     {
         var advisor = new ClaudeCliVisionAdvisor(new FakeProcessRunner(_ => Ok("")));
-        Assert.Equal(VisionAdviceStatus.Failed, advisor.ParseOutput(Ok("""{"type":"result","is_error":true,"result":"Not logged in"}"""), AdvisorTestData.Context).Status);
-        Assert.Equal(VisionAdviceStatus.Failed, advisor.ParseOutput(new ProcessResult { ExitCode = -1, StandardOutput = "", StandardError = "", TimedOut = true }, AdvisorTestData.Context).Status);
-        Assert.Equal(VisionAdviceStatus.Failed, advisor.ParseOutput(new ProcessResult { ExitCode = 1, StandardOutput = "", StandardError = "boom" }, AdvisorTestData.Context).Status);
+        Assert.Equal(VisionAdviceStatus.Failed, advisor.ParseOutput(Ok("""{"type":"result","is_error":true,"result":"Not logged in"}"""), AdvisorTestData.Request()).Status);
+        Assert.Equal(VisionAdviceStatus.Failed, advisor.ParseOutput(new ProcessResult { ExitCode = -1, StandardOutput = "", StandardError = "", TimedOut = true }, AdvisorTestData.Request()).Status);
+        Assert.Equal(VisionAdviceStatus.Failed, advisor.ParseOutput(new ProcessResult { ExitCode = 1, StandardOutput = "", StandardError = "boom" }, AdvisorTestData.Request()).Status);
     }
 
     [Fact]
@@ -264,6 +272,44 @@ public sealed class ProcessRunnerTests
             TestContext.Current.CancellationToken);
         Assert.True(result.TimedOut);
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public async Task Run_ChildClosesStdinEarly_IsNotKilled_KeepsExitCodeAndOutput()
+    {
+        // The child closes its stdin handle right away and keeps running; a large stdin then fails to write
+        // (broken pipe). That must not kill the child: it still prints and exits with its own code.
+        string dir = Path.Combine(Path.GetTempPath(), "agk-cli", Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string script = Path.Combine(dir, "close-stdin.ps1");
+            File.WriteAllText(script, """
+                $k = Add-Type -MemberDefinition '[DllImport("kernel32")] public static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] public static extern IntPtr GetStdHandle(int n);' -Name K -Namespace AgkTest -PassThru
+                [void]$k::CloseHandle($k::GetStdHandle(-10))
+                Start-Sleep -Milliseconds 1500
+                'done'
+                exit 3
+                """);
+
+            ProcessResult result = await new ProcessRunner().RunAsync(
+                new ProcessSpec
+                {
+                    FileName = "powershell.exe",
+                    Arguments = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+                    StandardInput = new string('a', 1_000_000),
+                    Timeout = TimeSpan.FromSeconds(60),
+                },
+                TestContext.Current.CancellationToken);
+
+            Assert.False(result.TimedOut);
+            Assert.Equal(3, result.ExitCode);
+            Assert.Contains("done", result.StandardOutput);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]

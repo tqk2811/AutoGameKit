@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
+using AutoGameKit.Agent.Actions;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
 using AutoGameKit.Agent.Processes;
@@ -21,20 +22,31 @@ public sealed record ClaudeCliOptions
 }
 
 /// <summary>
-/// Asks Claude Code in print mode. Runs
-/// <c>claude -p --output-format json --allowedTools Read --add-dir &lt;tmp&gt; [--model M]</c> in the temp folder,
-/// prompt on stdin (it names the PNG path, which the Read tool opens), and parses the <c>result</c> field of the JSON envelope.
+/// Asks Claude Code in print mode, locked down to reading the screenshot (flags checked against
+/// <c>claude --help</c> of Claude Code 2.1.332):
+/// <list type="bullet">
+/// <item><c>--safe-mode</c>: no CLAUDE.md, skills, plugins, hooks, MCP servers, custom agents of the user (auth and model still work).</item>
+/// <item><c>--strict-mcp-config</c> without <c>--mcp-config</c>: no MCP server at all.</item>
+/// <item><c>--tools Read</c> + <c>--allowedTools Read</c>: Read is the only built-in tool, pre-approved;
+/// <c>--disallowedTools Bash,Write,Edit,WebFetch,WebSearch</c> as a second fence; <c>--permission-mode dontAsk</c> denies any other prompt.</item>
+/// <item><c>--no-session-persistence</c>: the throw-away session is not saved.</item>
+/// </list>
+/// Runs in the temp folder (<c>--add-dir</c> it), prompt on stdin (it names the PNG path, which the Read tool opens),
+/// and parses the <c>result</c> field of the JSON envelope (<c>--output-format json</c>).
 /// Meant for a developer machine (Plan 4: a personal subscription is not for 24/7 bots).
 /// </summary>
 public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
 {
     private readonly IProcessRunner _runner;
     private readonly ClaudeCliOptions _options;
+    private readonly AgentActionSanitizer _sanitizer;
 
-    public ClaudeCliVisionAdvisor(IProcessRunner runner, ClaudeCliOptions? options = null)
+    /// <param name="sanitizer">Null = <see cref="AgentActionSanitizer.Default"/>.</param>
+    public ClaudeCliVisionAdvisor(IProcessRunner runner, ClaudeCliOptions? options = null, AgentActionSanitizer? sanitizer = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _options = options ?? new ClaudeCliOptions();
+        _sanitizer = sanitizer ?? AgentActionSanitizer.Default;
     }
 
     public string Name => "claude-cli";
@@ -44,7 +56,15 @@ public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
         ArgumentNullException.ThrowIfNull(request);
         using var folder = new TempImageFolder(_options.TempRoot, request.ImagePng);
 
-        List<string> arguments = ["-p", "--output-format", "json", "--allowedTools", "Read", "--add-dir", folder.Directory];
+        List<string> arguments =
+        [
+            "-p", "--output-format", "json",
+            "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+            "--tools", "Read", "--allowedTools", "Read",
+            "--disallowedTools", "Bash,Write,Edit,WebFetch,WebSearch",
+            "--permission-mode", "dontAsk",
+            "--add-dir", folder.Directory,
+        ];
         if (_options.Model is not null)
             arguments.AddRange(["--model", _options.Model]);
 
@@ -63,10 +83,10 @@ public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
             return VisionAdvice.Failed(Name, $"Could not start '{_options.ExecutablePath}': {ex.Message}");
         }
 
-        return ParseOutput(result, request.Context);
+        return ParseOutput(result, request);
     }
 
-    internal VisionAdvice ParseOutput(ProcessResult result, SituationContext context)
+    internal VisionAdvice ParseOutput(ProcessResult result, VisionAdviceRequest request)
     {
         if (result.TimedOut)
             return VisionAdvice.Failed(Name, $"claude did not finish within {_options.Timeout.TotalSeconds:0} s.");
@@ -83,7 +103,7 @@ public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
             string? text = root.TryGetProperty("result", out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
             if (isError || result.ExitCode != 0)
                 return VisionAdvice.Failed(Name, $"claude reported an error (exit {result.ExitCode}): {Tail(text ?? result.StandardError)}");
-            return AdviceResponseParser.Parse(Name, text, context);
+            return AdviceResponseParser.Parse(Name, text, request, _sanitizer);
         }
         catch (JsonException ex)
         {
