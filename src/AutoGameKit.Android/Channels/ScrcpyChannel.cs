@@ -15,6 +15,7 @@ internal sealed class ScrcpyChannel : IAndroidChannel
     private static readonly TimeSpan FramePollInterval = TimeSpan.FromMilliseconds(50);
 
     private readonly Scrcpy _scrcpy;
+    private readonly ScrcpyInput _input;
     private readonly string _deviceId;
     private readonly TimeSpan _captureTimeout;
     private int _lost;
@@ -26,6 +27,7 @@ internal sealed class ScrcpyChannel : IAndroidChannel
         _captureTimeout = captureTimeout;
         _scrcpy = new Scrcpy(deviceId);
         _scrcpy.OnDisconnect += OnScrcpyDisconnect;
+        _input = new ScrcpyInput(_scrcpy.Control, deviceId, () => ScreenSize);
     }
 
     /// <summary>
@@ -78,16 +80,16 @@ internal sealed class ScrcpyChannel : IAndroidChannel
         => WaitFrameAsync(_captureTimeout, cancellationToken);
 
     public Task TapAsync(Point point, CancellationToken cancellationToken)
-        => _scrcpy.Control.TapAsync(point, cancellationToken: cancellationToken);
+        => _input.TapAsync(point, cancellationToken);
 
     public Task LongPressAsync(Point point, TimeSpan duration, CancellationToken cancellationToken)
-        => _scrcpy.Control.TapAsync(point, ToMilliseconds(duration), cancellationToken);
+        => _input.PressAsync(point, duration, cancellationToken);
 
     public Task SwipeAsync(Point from, Point to, TimeSpan duration, CancellationToken cancellationToken)
-        => _scrcpy.Control.SwipeAsync(from, to, ToMilliseconds(duration), cancellationToken: cancellationToken);
+        => _input.SwipeAsync(from, to, duration, cancellationToken);
 
     public Task KeyAsync(int androidKeyCode, CancellationToken cancellationToken)
-        => _scrcpy.Control.KeyAsync((AndroidKeyCode)androidKeyCode, cancellationToken: cancellationToken);
+        => _input.KeyAsync(androidKeyCode, cancellationToken);
 
     public Task InputTextAsync(string text, CancellationToken cancellationToken)
     {
@@ -166,6 +168,4 @@ internal sealed class ScrcpyChannel : IAndroidChannel
             },
         };
     }
-
-    private static int ToMilliseconds(TimeSpan duration) => (int)Math.Clamp(duration.TotalMilliseconds, 1, int.MaxValue);
 }
