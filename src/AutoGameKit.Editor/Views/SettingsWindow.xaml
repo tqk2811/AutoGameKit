@@ -1,0 +1,89 @@
+<Window x:Class="AutoGameKit.Editor.Views.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:AutoGameKit.Editor.ViewModels"
+        Title="Settings" Width="560" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        d:DataContext="{d:DesignInstance vm:SettingsViewModel}"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d">
+    <StackPanel Margin="12">
+        <GroupBox Header="AI when a run is stuck (after the situation store)" Padding="6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Text="AI" VerticalAlignment="Center" />
+                <ComboBox Grid.Column="1" Margin="0,2" ItemsSource="{x:Static vm:SettingsViewModel.AiModes}" SelectedItem="{Binding AiMode}" />
+                <TextBlock Grid.Row="1" Text="Claude API key" VerticalAlignment="Center" />
+                <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,2">
+                    <PasswordBox x:Name="ApiKeyBox" PasswordChanged="OnApiKeyChanged" />
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="A key is stored (leave empty to keep it). " Foreground="Gray"
+                                   Visibility="{Binding HasStoredApiKey, Converter={StaticResource BoolToVisibility}}" />
+                        <CheckBox Content="Remove stored key" IsChecked="{Binding RemoveApiKey}"
+                                  Visibility="{Binding HasStoredApiKey, Converter={StaticResource BoolToVisibility}}" />
+                    </StackPanel>
+                </StackPanel>
+                <TextBlock Grid.Row="2" Text="Model (empty = default)" VerticalAlignment="Center" />
+                <TextBox Grid.Row="2" Grid.Column="1" Margin="0,2" Text="{Binding AiModel}" />
+                <TextBlock Grid.Row="3" Text="CLI executable" VerticalAlignment="Center" />
+                <TextBox Grid.Row="3" Grid.Column="1" Margin="0,2" Text="{Binding CliExecutablePath}" ToolTip="claude / codex; empty = found on PATH" />
+                <TextBlock Grid.Row="4" Text="Situation store" VerticalAlignment="Center" />
+                <ComboBox Grid.Row="4" Grid.Column="1" Margin="0,2" ItemsSource="{x:Static vm:SettingsViewModel.SituationStores}" SelectedItem="{Binding SituationStore}" />
+                <TextBlock Grid.Row="5" Text="qdrant.exe folder" VerticalAlignment="Center" />
+                <TextBox Grid.Row="5" Grid.Column="1" Margin="0,2" Text="{Binding QdrantInstallDirectory}" ToolTip="Empty = %LOCALAPPDATA%\AutoGameKit\qdrant (downloaded when missing)" />
+            </Grid>
+        </GroupBox>
+        <GroupBox Header="Devices" Padding="6" Margin="0,8,0,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="adb.exe (restart needed)" VerticalAlignment="Center" />
+                <TextBox Grid.Column="1" Text="{Binding AdbPath}" ToolTip="Empty = found on PATH" />
+            </Grid>
+        </GroupBox>
+        <GroupBox Header="MCP server (Streamable HTTP, only while the Editor is open)" Padding="6" Margin="0,8,0,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <CheckBox Grid.ColumnSpan="2" Content="Enabled" IsChecked="{Binding McpEnabled}" Margin="0,2" />
+                <TextBlock Grid.Row="1" Text="Address" VerticalAlignment="Center" />
+                <TextBox Grid.Row="1" Grid.Column="1" Margin="0,2" Text="{Binding McpAddress}" ToolTip="127.0.0.1 by default; any other address requires an API key" />
+                <TextBlock Grid.Row="2" Text="Port" VerticalAlignment="Center" />
+                <TextBox Grid.Row="2" Grid.Column="1" Margin="0,2" Text="{Binding McpPort}" />
+                <TextBlock Grid.Row="3" Text="API key" VerticalAlignment="Center" />
+                <StackPanel Grid.Row="3" Grid.Column="1" Margin="0,2">
+                    <PasswordBox x:Name="McpKeyBox" PasswordChanged="OnMcpKeyChanged" />
+                    <CheckBox Content="Remove stored key" IsChecked="{Binding RemoveMcpApiKey}"
+                              Visibility="{Binding HasStoredMcpApiKey, Converter={StaticResource BoolToVisibility}}" />
+                </StackPanel>
+            </Grid>
+        </GroupBox>
+        <TextBlock Text="{Binding Error}" Foreground="Firebrick" TextWrapping="Wrap" Margin="0,8,0,0" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Save" Width="80" IsDefault="True" Click="OnSave" Margin="0,0,8,0" />
+            <Button Content="Cancel" Width="80" IsCancel="True" />
+        </StackPanel>
+    </StackPanel>
+</Window>

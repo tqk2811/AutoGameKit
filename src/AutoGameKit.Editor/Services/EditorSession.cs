@@ -1,0 +1,113 @@
+using AutoGameKit.Graph.Commands;
+using AutoGameKit.Graph.Commands.BuiltIn;
+using AutoGameKit.Graph.Editing;
+using AutoGameKit.Graph.Editing.Interfaces;
+using AutoGameKit.Graph.Editing.Models;
+using AutoGameKit.Graph.Models;
+using AutoGameKit.Graph.Storage;
+using AutoGameKit.Runtime;
+
+namespace AutoGameKit.Editor.Services;
+
+/// <summary>
+/// The project open in the Editor, shared by the view models and the MCP server: both edit through the same
+/// <see cref="GraphDocument"/>, so every change goes through one validator and one undo history.
+/// <para>
+/// Thread-safe: the document reference is swapped atomically; <see cref="Changed"/> is raised on the thread that
+/// made the change (an MCP request thread, or the UI thread) and UI listeners must dispatch themselves.
+/// Owns the open <see cref="GraphDocument"/> (disposed on close); does not own <see cref="Catalog"/>.
+/// </para>
+/// </summary>
+public sealed class EditorSession : IDisposable
+{
+    private readonly Lock _sync = new();
+    private GraphDocument? _document;
+
+    public EditorSession(CommandCatalog catalog, EditAuthor user)
+    {
+        Catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
+        User = user ?? throw new ArgumentNullException(nameof(user));
+    }
+
+    public CommandCatalog Catalog { get; }
+
+    public CommandRegistry Registry => Catalog.Commands;
+
+    /// <summary>Author of edits made in the Editor UI.</summary>
+    public EditAuthor User { get; }
+
+    public GraphDocument? Document => Volatile.Read(ref _document);
+
+    /// <summary>Raised after a project was opened, created or closed (any thread).</summary>
+    public event EventHandler? DocumentReplaced;
+
+    /// <summary>Forwarded <see cref="GraphDocument.Changed"/> of the open document (any thread).</summary>
+    public event EventHandler<GraphChangedEventArgs>? Changed;
+
+    public GraphDocument RequireDocument()
+        => Document ?? throw new InvalidOperationException("No project is open.");
+
+    /// <summary>Opens the project folder <paramref name="directory"/> (must contain project.json).</summary>
+    public GraphDocument Open(string directory)
+    {
+        ProjectFolder folder = new(directory);
+        if (!folder.Exists)
+            throw new FileNotFoundException($"'{folder.ProjectFilePath}' does not exist.", folder.ProjectFilePath);
+        GraphDocument document = GraphDocument.Open(folder, Registry);
+        Replace(document);
+        return document;
+    }
+
+    /// <summary>Creates a new project in <paramref name="directory"/> (assets/, crops/, modules/ created by the save) and opens it.</summary>
+    public GraphDocument Create(string directory, string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ProjectFolder folder = new(directory);
+        if (folder.Exists)
+            throw new IOException($"'{folder.ProjectFilePath}' already exists.");
+        ProjectModel project = CreateProject(name);
+        folder.Save(project);
+        return Open(folder.RootPath);
+    }
+
+    /// <summary>Applies <paramref name="edit"/> as the Editor user.</summary>
+    public EditResult Execute(IGraphEdit edit) => RequireDocument().Execute(edit, User);
+
+    public void Close() => Replace(null);
+
+    public void Dispose() => Close();
+
+    /// <summary>New project: a project graph with an entry node.</summary>
+    internal static ProjectModel CreateProject(string name)
+        => new()
+        {
+            Name = name,
+            Graph = new GraphModel
+            {
+                Nodes = [new GraphNode { Id = "start", Type = EntryCommand.Id, Position = new NodePosition(0, 0) }],
+            },
+        };
+
+    private void Replace(GraphDocument? document)
+    {
+        GraphDocument? old;
+        lock (_sync)
+        {
+            old = _document;
+            if (old is not null)
+                old.Changed -= OnChanged;
+            if (document is not null)
+                document.Changed += OnChanged;
+            Volatile.Write(ref _document, document);
+        }
+        old?.Dispose();
+        DocumentReplaced?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnChanged(object? sender, GraphChangedEventArgs e)
+    {
+        // A late event of a document already replaced is dropped.
+        if (ReferenceEquals(sender, Document))
+            Changed?.Invoke(this, e);
+    }
+}

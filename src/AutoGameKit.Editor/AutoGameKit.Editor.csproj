@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<!-- Same Windows 10 TFM as AutoGameKit.Runtime (recognition commands run on Windows.Graphics). -->
+		<TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+		<OutputType>WinExe</OutputType>
+		<UseWPF>true</UseWPF>
+		<RootNamespace>AutoGameKit.Editor</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<!-- The MCP server is an in-process Kestrel host (Streamable HTTP). -->
+		<FrameworkReference Include="Microsoft.AspNetCore.App" />
+		<PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+		<PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.0" />
+		<PackageReference Include="Nodify" Version="7.3.0" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\AutoGameKit.Graph\AutoGameKit.Graph.csproj" />
+		<ProjectReference Include="..\AutoGameKit.Runtime\AutoGameKit.Runtime.csproj" />
+		<ProjectReference Include="..\AutoGameKit.Runtime.Agent\AutoGameKit.Runtime.Agent.csproj" />
+		<ProjectReference Include="..\AutoGameKit.Android\AutoGameKit.Android.csproj" />
+		<ProjectReference Include="..\AutoGameKit.Windows\AutoGameKit.Windows.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- WPF projects do not get these implicit usings. -->
+		<Using Include="System.IO" />
+		<Using Include="System.Net.Http" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="AutoGameKit.Editor.Tests" />
+	</ItemGroup>
+
+</Project>

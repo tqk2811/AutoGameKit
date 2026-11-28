@@ -23,4 +23,5 @@
   <Project Path="AutoGameKit.Qdrant.Hosting/AutoGameKit.Qdrant.Hosting.csproj" />
   <Project Path="AutoGameKit.Agent/AutoGameKit.Agent.csproj" />
   <Project Path="AutoGameKit.Runtime.Agent/AutoGameKit.Runtime.Agent.csproj" />
+  <Project Path="AutoGameKit.Editor/AutoGameKit.Editor.csproj" />
 </Solution>
