@@ -84,12 +84,20 @@ public class AndroidDeviceTests
         FakeAndroidChannel channel = new(new Size(10, 10));
         await using AndroidDevice device = CreateDevice(channel);
         int raised = 0;
-        device.Disconnected += (_, _) => Interlocked.Increment(ref raised);
+        TaskCompletionSource firstRaise = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        device.Disconnected += (_, _) =>
+        {
+            Interlocked.Increment(ref raised);
+            firstRaise.TrySetResult();
+        };
 
         channel.Disconnect();
         channel.Disconnect();
 
         Assert.False(device.IsAlive);
+        // Disconnected is raised on the thread pool, so wait for it before counting.
+        await firstRaise.Task.WaitAsync(Guard, Ct);
+        await Task.Delay(200, Ct); // give a (wrong) second raise time to show up
         Assert.Equal(1, raised);
     }
 
