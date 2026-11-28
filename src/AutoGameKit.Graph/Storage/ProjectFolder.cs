@@ -25,6 +25,9 @@ public sealed class ProjectFolder
     public const string GitIgnoreFileName = ".gitignore";
     public const string ModuleFileExtension = ".json";
 
+    /// <summary>Suffix of the files a save writes before moving them in place.</summary>
+    public const string TempFileSuffix = ".tmp";
+
     /// <summary>Written once when the folder has no <c>.gitignore</c>; never overwritten.</summary>
     public const string GitIgnoreTemplate =
         "# Local Qdrant data: binary and written continuously. Share the store through snapshots/ instead.\n" +
@@ -53,12 +56,16 @@ public sealed class ProjectFolder
         return Path.Combine(ModulesDirectory, moduleName + ModuleFileExtension);
     }
 
-    /// <summary>Reads <c>project.json</c> and every <c>modules/*.json</c>.</summary>
+    /// <summary>
+    /// Reads <c>project.json</c> and every <c>modules/*.json</c>. Temp files left by a save that
+    /// was interrupted are deleted first: the files they would have replaced are still complete.
+    /// </summary>
     /// <exception cref="GraphFormatException">A file cannot be read.</exception>
     public ProjectModel Load()
     {
         if (!Exists)
             throw new FileNotFoundException("Project file not found.", ProjectFilePath);
+        DeleteTempFiles();
 
         ProjectModel project = GraphJson.DeserializeProject(File.ReadAllText(ProjectFilePath, _utf8NoBom), ProjectFilePath);
         if (!Directory.Exists(ModulesDirectory))
@@ -82,6 +89,16 @@ public sealed class ProjectFolder
     /// <summary>
     /// Writes <c>project.json</c> and one file per module, deletes module files of removed modules,
     /// creates <c>assets/</c> and <c>crops/</c>, and writes the template <c>.gitignore</c> if missing.
+    /// <list type="number">
+    /// <item>Every changed file is written to a temp file first, so a failure while serializing or
+    /// writing (disk full...) leaves every project file as it was.</item>
+    /// <item>The temp files are then moved in place one after the other. A crash in this short step
+    /// can leave some files new and some old, but never a half written file.</item>
+    /// <item>Module files of removed modules are deleted last, so a failure never loses a module that
+    /// is still in the project.</item>
+    /// </list>
+    /// Module file names are compared ordinally: renaming a module by case only renames its file,
+    /// also on file systems that ignore case.
     /// </summary>
     public void Save(ProjectModel project)
     {
@@ -101,19 +118,65 @@ public sealed class ProjectFolder
         if (!File.Exists(gitIgnorePath))
             File.WriteAllText(gitIgnorePath, GitIgnoreTemplate, _utf8NoBom);
 
-        WriteIfChanged(ProjectFilePath, GraphJson.SerializeProject(project));
+        DeleteTempFiles();
 
-        HashSet<string> written = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ModuleModel module in project.Modules.Values)
+        // Names as stored on disk; a case-insensitive file system may hold "login.json" for "Login".
+        List<string> existing = ListModuleFiles();
+        HashSet<string> wanted = new(StringComparer.Ordinal);
+        List<PendingFile> pending = [];
+        try
         {
-            string path = GetModuleFilePath(module.Name);
-            WriteIfChanged(path, GraphJson.SerializeModule(module));
-            written.Add(Path.GetFileName(path));
+            AddIfChanged(pending, ProjectFilePath, GraphJson.SerializeProject(project), null);
+            foreach (ModuleModel module in project.Modules.Values)
+            {
+                string fileName = module.Name + ModuleFileExtension;
+                wanted.Add(fileName);
+                // A file whose name differs only by case is renamed to the module's exact name.
+                string? wrongCase = existing.Contains(fileName, StringComparer.Ordinal)
+                    ? null
+                    : existing.FirstOrDefault(x => string.Equals(x, fileName, StringComparison.OrdinalIgnoreCase));
+                AddIfChanged(pending, GetModuleFilePath(module.Name), GraphJson.SerializeModule(module), wrongCase);
+            }
+        }
+        catch
+        {
+            foreach (PendingFile file in pending)
+                File.Delete(file.TempPath);
+            throw;
         }
 
-        foreach (string path in Directory.EnumerateFiles(ModulesDirectory, "*" + ModuleFileExtension))
+        foreach (PendingFile file in pending)
         {
-            if (!written.Contains(Path.GetFileName(path)))
+            if (file.WrongCaseName is not null)
+                File.Move(Path.Combine(ModulesDirectory, file.WrongCaseName), file.Path);
+            if (file.Content is not null)
+                File.Move(file.TempPath, file.Path, overwrite: true);
+        }
+
+        List<string> after = ListModuleFiles();
+        foreach (string name in after)
+        {
+            if (wanted.Contains(name))
+                continue;
+            string? module = wanted.FirstOrDefault(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
+            if (module is not null && !after.Contains(module, StringComparer.Ordinal))
+            {
+                // The only file of a kept module still has the wrong case: deleting it would lose the module.
+                throw new IOException($"Module file '{name}' could not be renamed to '{module}'.");
+            }
+            // Removed module, or a stale twin differing by case on a case-sensitive file system.
+            File.Delete(Path.Combine(ModulesDirectory, name));
+        }
+    }
+
+    /// <summary>Deletes <c>*.tmp</c> files a save left behind in the project and modules folders.</summary>
+    public void DeleteTempFiles()
+    {
+        foreach (string directory in (string[])[RootPath, ModulesDirectory])
+        {
+            if (!Directory.Exists(directory))
+                continue;
+            foreach (string path in Directory.EnumerateFiles(directory, "*" + ModuleFileExtension + TempFileSuffix))
                 File.Delete(path);
         }
     }
@@ -134,14 +197,26 @@ public sealed class ProjectFolder
         return parts.All(x => x.Length > 0 && x != "." && x != "..") && parts[0].IndexOf(':') < 0;
     }
 
+    private List<string> ListModuleFiles()
+        => Directory.EnumerateFiles(ModulesDirectory, "*" + ModuleFileExtension)
+            .Select(x => Path.GetFileName(x))
+            .Where(x => x.EndsWith(ModuleFileExtension, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
     // Skipping unchanged files keeps timestamps, so git and file watchers only see real edits.
-    // Writes go to a temp file first so a crash never leaves a half written file.
-    private static void WriteIfChanged(string path, string content)
+    private static void AddIfChanged(List<PendingFile> pending, string path, string content, string? wrongCaseName)
     {
-        if (File.Exists(path) && File.ReadAllText(path, _utf8NoBom) == content)
+        if (wrongCaseName is null && File.Exists(path) && File.ReadAllText(path, _utf8NoBom) == content)
             return;
-        string temp = path + ".tmp";
-        File.WriteAllText(temp, content, _utf8NoBom);
-        File.Move(temp, path, overwrite: true);
+        bool unchanged = wrongCaseName is not null
+            && File.ReadAllText(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path)!, wrongCaseName), _utf8NoBom) == content;
+        PendingFile file = new(path, path + TempFileSuffix, unchanged ? null : content, wrongCaseName);
+        if (file.Content is not null)
+            File.WriteAllText(file.TempPath, file.Content, _utf8NoBom);
+        pending.Add(file);
     }
+
+    /// <param name="Content">Null when only the case of the file name changes.</param>
+    /// <param name="WrongCaseName">Current name of the file when it differs from the wanted one only by case.</param>
+    private sealed record PendingFile(string Path, string TempPath, string? Content, string? WrongCaseName);
 }

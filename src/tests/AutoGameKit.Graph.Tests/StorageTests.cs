@@ -68,6 +68,62 @@ public class StorageTests
     }
 
     [Fact]
+    public void Folder_Save_CaseOnlyRename_RenamesTheFile()
+    {
+        using TempDirectory temp = new();
+        ProjectFolder folder = new(temp.Path);
+        ProjectModel project = DailyGift();
+        folder.Save(project);
+
+        ModuleModel renamed = project.Modules[GiftModule] with { Name = "NHẬN QUÀ" };
+        folder.Save(project with { Modules = project.Modules.Remove(GiftModule).Add(renamed.Name, renamed) });
+
+        string[] files = Directory.GetFiles(Path.Combine(temp.Path, "modules")).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray()!;
+        Assert.Equal(["NHẬN QUÀ.json", "Đăng nhập.json"], files);
+        Assert.Equal("NHẬN QUÀ", folder.Load().Modules["nhận quà"].Name);
+    }
+
+    [Fact]
+    public void Folder_Save_FailureBeforeMoving_LeavesEveryFileAsItWas()
+    {
+        using TempDirectory temp = new();
+        ProjectFolder folder = new(temp.Path);
+        ProjectModel project = DailyGift();
+        folder.Save(project);
+        string projectJson = File.ReadAllText(Path.Combine(temp.Path, "project.json"));
+        // A directory where the temp file of the gift module must go makes writing it fail.
+        Directory.CreateDirectory(Path.Combine(temp.Path, "modules", "Nhận quà.json.tmp"));
+
+        ProjectModel changed = project with { Description = "changed" };
+        changed = changed.EditModule(GiftModule, m => m with { Description = "changed" });
+        Assert.ThrowsAny<Exception>(() => folder.Save(changed));
+
+        Assert.Equal(projectJson, File.ReadAllText(Path.Combine(temp.Path, "project.json")));
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.tmp", SearchOption.AllDirectories));
+        Assert.Equal("Nhận quà ngày", folder.Load().Description);
+    }
+
+    [Fact]
+    public void Folder_LeftoverTempFiles_AreDeletedOnLoadAndSave()
+    {
+        using TempDirectory temp = new();
+        ProjectFolder folder = new(temp.Path);
+        folder.Save(DailyGift());
+        string moduleTemp = Path.Combine(temp.Path, "modules", "Nhận quà.json.tmp");
+        string projectTemp = Path.Combine(temp.Path, "project.json.tmp");
+        File.WriteAllText(moduleTemp, "{ half");
+        File.WriteAllText(projectTemp, "{ half");
+
+        Assert.Equal(2, folder.Load().Modules.Count);
+        Assert.False(File.Exists(moduleTemp));
+        Assert.False(File.Exists(projectTemp));
+
+        File.WriteAllText(moduleTemp, "{ half");
+        folder.Save(DailyGift());
+        Assert.False(File.Exists(moduleTemp));
+    }
+
+    [Fact]
     public void Folder_Save_DoesNotRewriteUnchangedFiles()
     {
         using TempDirectory temp = new();
