@@ -89,14 +89,19 @@ public sealed partial class TemplateStore : IDisposable
     /// Lease on the template image at <paramref name="size"/>, in grayscale when <paramref name="gray"/>.
     /// The image is <see cref="Image{TColor, TDepth}"/> of <see cref="Bgr"/> or <see cref="Gray"/> bytes.
     /// Dispose the lease when the search is done; never modify the image.
+    /// <para>
+    /// <paramref name="variantsNeeded"/> is how many derived copies of this template the caller keeps in use
+    /// (scale steps x coarse x grayscale): the template keeps at least that many, whatever the configured limit,
+    /// so one search does not evict its own copies. 0 asks for nothing beyond the limit.
+    /// </para>
     /// </summary>
-    internal TemplateLease Acquire(string templatePath, Size size, bool gray)
+    internal TemplateLease Acquire(string templatePath, Size size, bool gray, int variantsNeeded = 0)
     {
         string imagePath = ResolveUnder(AssetsDirectory, templatePath);
         while (true)
         {
             // Null: the entry was invalidated between the lookup and the lease; the next lookup gets a fresh one.
-            if (GetEntry(imagePath).TryAcquire(new VariantKey(size, gray)) is { } lease)
+            if (GetEntry(imagePath).TryAcquire(new VariantKey(size, gray), variantsNeeded) is { } lease)
                 return lease;
         }
     }

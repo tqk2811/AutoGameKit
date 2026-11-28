@@ -95,12 +95,67 @@ public sealed class TemplateStoreTests : IDisposable
         using Bitmap screen = TestProject.Noise(200, 200, seed: 43);
         using (Bitmap template = TestProject.Crop(screen, new Rectangle(50, 50, 40, 40)))
             project.SaveAsset("many.png", template);
+
+        // Callers that do not say how many copies they use get the configured limit.
+        foreach (int side in new[] { 32, 34, 36, 38, 42 })
+            project.Store.Acquire("many.png", new Size(side, side), gray: false).Dispose();
+
+        Assert.Equal(2, project.Store.GetVariantCount("many.png"));
+    }
+
+    [Fact]
+    public void ManyScaleSteps_AreAllKeptDespiteSmallLimit()
+    {
+        using TestProject project = new(maxVariantsPerTemplate: 2);
+        using Bitmap screen = TestProject.Noise(200, 200, seed: 43);
+        using (Bitmap template = TestProject.Crop(screen, new Rectangle(50, 50, 40, 40)))
+            project.SaveAsset("many.png", template);
         using SearchImage image = new(screen);
         TemplateMatcher matcher = new(project.Store);
+        // Six steps, one of them (1.0) is the original image: five derived copies.
+        TemplateImage template2 = new() { Path = "many.png", ScaleSteps = [0.8, 0.85, 0.9, 0.95, 1.0, 1.05] };
 
-        MatchResult? result = matcher.Find(image, new TemplateImage { Path = "many.png", ScaleSteps = [0.8, 0.85, 0.9, 0.95, 1.0, 1.05] });
-
+        MatchResult? result = matcher.Find(image, template2);
         Assert.Equal(new Rectangle(50, 50, 40, 40), result?.Bounds);
-        Assert.Equal(2, project.Store.GetVariantCount("many.png"));
+        Assert.Equal(5, project.Store.GetVariantCount("many.png"));
+
+        // A second search reuses them instead of rebuilding and evicting in a loop.
+        matcher.Find(image, template2);
+        Assert.Equal(5, project.Store.GetVariantCount("many.png"));
+    }
+
+    [Fact]
+    public void ManyScaleSteps_WithCoarseAndGray_KeepBothLevels()
+    {
+        using TestProject project = new(maxVariantsPerTemplate: 2);
+        using Bitmap screen = TestProject.Noise(400, 300, seed: 44);
+        using (Bitmap template = TestProject.Crop(screen, new Rectangle(100, 80, 64, 64)))
+            project.SaveAsset("level.png", template);
+        using SearchImage image = new(screen);
+        TemplateMatcher matcher = new(project.Store);
+        TemplateImage search = new() { Path = "level.png", ScaleSteps = [0.9, 1.0, 1.1], CoarseFactor = 0.5, Grayscale = true };
+
+        Assert.NotNull(matcher.Find(image, search));
+        int first = project.Store.GetVariantCount("level.png");
+        Assert.NotNull(matcher.Find(image, search));
+
+        // Gray copies of all three sizes plus their coarse copies: more than the limit of 2, and stable.
+        Assert.True(first >= 6, $"Expected at least 6 copies, got {first}.");
+        Assert.Equal(first, project.Store.GetVariantCount("level.png"));
+    }
+
+    [Fact]
+    public void Lease_ImageAfterDispose_Throws()
+    {
+        using Bitmap screen = TestProject.Noise(100, 100, seed: 45);
+        using (Bitmap template = TestProject.Crop(screen, new Rectangle(10, 10, 20, 20)))
+            _project.SaveAsset("lease.png", template);
+        TemplateLease lease = _project.Store.Acquire("lease.png", new Size(10, 10), gray: false);
+        Assert.Equal(new Size(10, 10), lease.Image.Size);
+
+        lease.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => lease.Image);
+        lease.Dispose();
     }
 }

@@ -20,6 +20,7 @@ public sealed partial class TemplateStore
         private readonly LinkedList<(VariantKey Key, CachedImage Image)> _lru = new();
         private readonly Dictionary<VariantKey, LinkedListNode<(VariantKey Key, CachedImage Image)>> _variants = [];
         private CachedImage? _original;
+        private int _neededVariants;
         private bool _closed;
 
         public TemplateEntry(string fullPath, int maxVariants)
@@ -35,13 +36,19 @@ public sealed partial class TemplateStore
                 return _closed ? null : LoadOriginal().Image.Size;
         }
 
-        /// <summary>Lease on the image at <paramref name="key"/>; null when the entry was closed meanwhile.</summary>
-        public TemplateLease? TryAcquire(VariantKey key)
+        /// <summary>
+        /// Lease on the image at <paramref name="key"/>; null when the entry was closed meanwhile.
+        /// The entry keeps at least <paramref name="variantsNeeded"/> copies (the most any caller asked for so far),
+        /// even above the configured limit: a search using more sizes than the limit would otherwise evict its own copies.
+        /// </summary>
+        public TemplateLease? TryAcquire(VariantKey key, int variantsNeeded)
         {
             lock (_lock)
             {
                 if (_closed)
                     return null;
+                _neededVariants = Math.Max(_neededVariants, variantsNeeded);
+                int limit = Math.Max(_maxVariants, _neededVariants);
                 CachedImage original = LoadOriginal();
                 if (!key.Gray && key.Size == original.Image.Size)
                     return new TemplateLease(original);
@@ -55,7 +62,7 @@ public sealed partial class TemplateStore
 
                 CachedImage created = new(CreateVariant((Image<Bgr, byte>)original.Image, key));
                 _variants[key] = _lru.AddFirst((key, created));
-                while (_lru.Count > _maxVariants)
+                while (_lru.Count > limit)
                 {
                     LinkedListNode<(VariantKey Key, CachedImage Image)> last = _lru.Last!;
                     _lru.RemoveLast();

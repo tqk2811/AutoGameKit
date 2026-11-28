@@ -119,6 +119,38 @@ public sealed class TemplateMatcherScaleTests : IDisposable
     }
 
     [Fact]
+    public void Find_Coarse_FallsBackToFullSizeWhenLookAlikesHideTheMatch()
+    {
+        // The template is a 64x64 frame with a small icon in it. Six look-alikes share the frame but carry other
+        // icons, and sit on the coarse grid, so at the coarse level they outscore the real one (off the grid).
+        using Bitmap frame = TestProject.Noise(64, 64, seed: 60);
+        using Bitmap icon = TestProject.Noise(16, 16, seed: 61);
+        using Bitmap template = (Bitmap)frame.Clone();
+        TestProject.Paste(template, icon, new Point(24, 24));
+        _project.SaveAsset("frame.png", template);
+
+        using Bitmap screen = TestProject.Noise(640, 360, seed: 62);
+        for (int i = 0; i < 6; i++)
+        {
+            using Bitmap decoy = (Bitmap)frame.Clone();
+            using Bitmap otherIcon = TestProject.Noise(16, 16, seed: 70 + i);
+            TestProject.Paste(decoy, otherIcon, new Point(24, 24));
+            TestProject.Paste(screen, decoy, new Point(8 + (i % 3) * 200, 8 + (i / 3) * 160));
+        }
+        Point real = new(417, 261);
+        TestProject.Paste(screen, template, real);
+        using SearchImage image = new(screen);
+
+        MatchResult? withFallback = _matcher.Find(image, new TemplateImage { Path = "frame.png", CoarseFactor = 0.25, Threshold = 0.95 });
+        MatchResult? withoutFallback = _matcher.Find(image, new TemplateImage { Path = "frame.png", CoarseFactor = 0.25, Threshold = 0.95, CoarseFallbackToFull = false });
+        MatchResult? moreCandidates = _matcher.Find(image, new TemplateImage { Path = "frame.png", CoarseFactor = 0.25, Threshold = 0.95, CoarseCandidates = 12, CoarseFallbackToFull = false });
+
+        Assert.Equal(new Rectangle(real, new Size(64, 64)), withFallback?.Bounds);
+        Assert.Null(withoutFallback);
+        Assert.Equal(new Rectangle(real, new Size(64, 64)), moreCandidates?.Bounds);
+    }
+
+    [Fact]
     public void Find_RejectsOutOfRangeOptions()
     {
         using Bitmap screen = TestProject.Noise(64, 64, seed: 57);
@@ -128,6 +160,7 @@ public sealed class TemplateMatcherScaleTests : IDisposable
 
         Assert.Throws<ArgumentOutOfRangeException>(() => _matcher.Find(image, new TemplateImage { Path = "o.png", Threshold = 1.5 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => _matcher.Find(image, new TemplateImage { Path = "o.png", CoarseFactor = 1 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _matcher.Find(image, new TemplateImage { Path = "o.png", CoarseCandidates = 0 }));
     }
 
     private sealed class ListLogger : ILogger<TemplateMatcher>

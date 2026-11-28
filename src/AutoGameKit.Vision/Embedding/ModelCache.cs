@@ -14,17 +14,37 @@ namespace AutoGameKit.Vision.Embedding;
 /// </summary>
 public sealed class ModelCache
 {
+    /// <summary>Default for the longest wait on another process's download lock.</summary>
+    public static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromMinutes(10);
+
     private static readonly TimeSpan _lockRetryDelay = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>
+    /// Consecutive "access denied" results with no lock file on disk before giving up: a file whose delete is
+    /// pending can briefly look absent, but a folder we cannot write to never recovers.
+    /// </summary>
+    private const int _maxDeniedWithoutFile = 10;
+
+    private const int _errorSharingViolation = 32;
+    private const int _errorLockViolation = 33;
+
     private readonly HttpClient _httpClient;
+    private readonly TimeSpan _lockTimeout;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="directory">Cache folder; null uses <see cref="DefaultDirectory"/>.</param>
     /// <param name="httpClient">Client used for downloads; not disposed by the cache.</param>
-    public ModelCache(string? directory, HttpClient httpClient)
+    /// <param name="lockTimeout">
+    /// Longest wait for the download lock held by another process; null uses <see cref="DefaultLockTimeout"/>.
+    /// It bounds the wait for the lock only, not the download itself.
+    /// </param>
+    public ModelCache(string? directory, HttpClient httpClient, TimeSpan? lockTimeout = null)
     {
         Directory = Path.GetFullPath(directory ?? DefaultDirectory);
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        _lockTimeout = lockTimeout ?? DefaultLockTimeout;
+        if (_lockTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(lockTimeout), lockTimeout, "Lock timeout must be positive.");
     }
 
     /// <summary><c>%LOCALAPPDATA%\AutoGameKit\models</c>.</summary>
@@ -49,6 +69,7 @@ public sealed class ModelCache
     /// <summary>Path of the model, downloading and verifying it first when missing.</summary>
     /// <param name="progress">Receives the number of bytes downloaded so far.</param>
     /// <exception cref="InvalidDataException">The downloaded file does not match the pinned size or hash.</exception>
+    /// <exception cref="TimeoutException">Another process held the download lock longer than the lock timeout.</exception>
     public async Task<string> EnsureAsync(OnnxModelDescriptor model, IProgress<long>? progress = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -65,6 +86,7 @@ public sealed class ModelCache
             // Another process may have finished the download while we waited for the lock.
             if (IsCached(model))
                 return path;
+            DeleteStalePartialFiles(path);
             await DownloadAsync(model, path, progress, cancellationToken).ConfigureAwait(false);
             return path;
         }
@@ -77,21 +99,55 @@ public sealed class ModelCache
     /// <summary>
     /// Opens the lock file exclusively, retrying while another process holds it. The file deletes itself on close.
     /// A file lock (rather than a named mutex) is released by the OS if the process dies, and works across awaits.
+    /// Only "held by someone else" is retried (sharing violation, or the lock file of a process that just
+    /// finished and is pending delete); any other failure (read-only folder, bad path) is thrown at once.
     /// </summary>
-    private static async Task<FileStream> AcquireFileLockAsync(string lockPath, CancellationToken cancellationToken)
+    private async Task<FileStream> AcquireFileLockAsync(string lockPath, CancellationToken cancellationToken)
     {
+        long deadline = Environment.TickCount64 + (long)_lockTimeout.TotalMilliseconds;
+        int deniedWithoutFile = 0;
         while (true)
         {
             try
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
             }
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) is _errorSharingViolation or _errorLockViolation)
+            {
+                // Held by another process.
+            }
+            catch (UnauthorizedAccessException) when (File.Exists(lockPath) || ++deniedWithoutFile <= _maxDeniedWithoutFile)
+            {
+                // The lock file exists and cannot be opened: its owner just closed it and the delete is pending.
+            }
+
+            if (Environment.TickCount64 >= deadline)
+                throw new TimeoutException($"Timed out after {_lockTimeout} waiting for the model download lock '{lockPath}'.");
+            await Task.Delay(_lockRetryDelay, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Removes temporary files left by downloads that died; the caller holds the lock, so none is live.</summary>
+    private void DeleteStalePartialFiles(string path)
+    {
+        string pattern = Path.GetFileName(path) + ".*.part";
+        foreach (string stale in System.IO.Directory.EnumerateFiles(Directory, pattern))
+        {
+            try
+            {
+                File.Delete(stale);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // Held by another process (sharing violation, or pending delete of its lock file).
-                await Task.Delay(_lockRetryDelay, cancellationToken).ConfigureAwait(false);
+                // Best effort: a leftover temporary file is only wasted space.
             }
         }
+    }
+
+    private static async Task<string> HashFileAsync(string path, CancellationToken cancellationToken)
+    {
+        await using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, useAsync: true);
+        return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false));
     }
 
     private async Task DownloadAsync(OnnxModelDescriptor model, string path, IProgress<long>? progress, CancellationToken cancellationToken)
@@ -131,7 +187,11 @@ public sealed class ModelCache
             }
             catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && IsCached(model))
             {
-                // The target is in use (e.g. loaded by a process that did not take the lock) but already complete.
+                // The target is in use (e.g. loaded by a process that did not take the lock) and has the right size;
+                // accept it only when it is also the right file, not just a file of the same length.
+                string existing = await HashFileAsync(path, cancellationToken).ConfigureAwait(false);
+                if (!string.Equals(existing, model.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Model file '{path}' is in use and does not match the pinned SHA-256 (got {existing}); it could not be replaced.", ex);
             }
         }
         finally

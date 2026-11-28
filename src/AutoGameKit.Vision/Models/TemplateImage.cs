@@ -44,7 +44,29 @@ public sealed record TemplateImage
     /// <summary>
     /// Coarse-to-fine search: first match screen and template downscaled by this factor (0 &lt; f &lt; 1, e.g. 0.5),
     /// then refine each candidate at full size around its position. Much faster on large screens; templates
-    /// smaller than a few pixels at the coarse size are searched at full size. Null searches at full size only.
+    /// smaller than a few pixels at the coarse size, and flat (single-color) templates, are searched at full
+    /// size. Null searches at full size only.
+    /// <para>
+    /// Trade-off: the coarse level only ranks places, so a true match whose coarse score is lower than
+    /// <see cref="CoarseCandidates"/> look-alikes can be missed. See <see cref="CoarseCandidates"/> and
+    /// <see cref="CoarseFallbackToFull"/>.
+    /// </para>
     /// </summary>
     public double? CoarseFactor { get; init; }
+
+    /// <summary>
+    /// With <see cref="CoarseFactor"/>: how many of the best coarse places <c>Find</c> refines at full size
+    /// (<c>FindAll</c> refines up to its <c>maxResults</c> instead). More candidates make a miss less likely
+    /// when the screen holds many look-alikes of the template, at the price of one small full-size match each.
+    /// </summary>
+    public int CoarseCandidates { get; init; } = 4;
+
+    /// <summary>
+    /// With <see cref="CoarseFactor"/>: when none of the refined candidates reaches <see cref="Threshold"/>,
+    /// <c>Find</c> searches the whole region at full size before giving up. Guarantees the same answer as a
+    /// full-size search (no missed match), but a template that is genuinely absent then costs the coarse pass
+    /// plus a full-size search, i.e. slower than full size alone. Set false when "not found" must be cheap and
+    /// an occasional miss is acceptable. Only <c>Find</c> falls back; <c>FindAll</c> never does.
+    /// </summary>
+    public bool CoarseFallbackToFull { get; init; } = true;
 }

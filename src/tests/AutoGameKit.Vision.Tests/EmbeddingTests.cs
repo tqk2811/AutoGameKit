@@ -98,6 +98,86 @@ public sealed class EmbeddingTests
     }
 
     [Fact]
+    public async Task ModelCache_LockHeldByAnotherProcess_TimesOutWithLockPath()
+    {
+        byte[] content = RandomNumberGenerator.GetBytes(100);
+        string directory = Path.Combine(Path.GetTempPath(), "AutoGameKit.Vision.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        using HttpClient client = new(new StaticHandler(content));
+        ModelCache cache = new(directory, client, lockTimeout: TimeSpan.FromMilliseconds(400));
+        OnnxModelDescriptor model = new("locked.onnx", new Uri("https://example.invalid/locked"), Convert.ToHexStringLower(SHA256.HashData(content)), content.Length);
+        string lockPath = cache.GetPath(model) + ".lock";
+        try
+        {
+            // Stands for another process: an exclusive handle on the lock file.
+            using FileStream holder = new(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+
+            TimeoutException ex = await Assert.ThrowsAsync<TimeoutException>(
+                () => cache.EnsureAsync(model, cancellationToken: TestContext.Current.CancellationToken));
+
+            Assert.Contains(lockPath, ex.Message);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ModelCache_UnusableLockPath_FailsFastInsteadOfWaiting()
+    {
+        byte[] content = RandomNumberGenerator.GetBytes(100);
+        string directory = Path.Combine(Path.GetTempPath(), "AutoGameKit.Vision.Tests", Guid.NewGuid().ToString("N"));
+        using HttpClient client = new(new StaticHandler(content));
+        // The default 10 minute timeout must not matter: this failure is not "held by someone else".
+        ModelCache cache = new(directory, client);
+        OnnxModelDescriptor model = new("broken.onnx", new Uri("https://example.invalid/broken"), Convert.ToHexStringLower(SHA256.HashData(content)), content.Length);
+        // A folder where the lock file should be cannot be opened as a file, and never frees up.
+        Directory.CreateDirectory(cache.GetPath(model) + ".lock");
+        try
+        {
+            using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            limit.CancelAfter(TimeSpan.FromSeconds(20));
+
+            Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => cache.EnsureAsync(model, cancellationToken: limit.Token));
+
+            Assert.IsNotType<OperationCanceledException>(ex);
+            Assert.IsNotType<TaskCanceledException>(ex);
+            Assert.IsNotType<TimeoutException>(ex);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ModelCache_DeletesStalePartialFilesBeforeDownloading()
+    {
+        byte[] content = RandomNumberGenerator.GetBytes(500);
+        string directory = Path.Combine(Path.GetTempPath(), "AutoGameKit.Vision.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        using HttpClient client = new(new StaticHandler(content));
+        ModelCache cache = new(directory, client);
+        OnnxModelDescriptor model = new("fresh.onnx", new Uri("https://example.invalid/fresh"), Convert.ToHexStringLower(SHA256.HashData(content)), content.Length);
+        string stale = cache.GetPath(model) + "." + Guid.NewGuid().ToString("N") + ".part";
+        string other = Path.Combine(directory, "other.onnx." + Guid.NewGuid().ToString("N") + ".part");
+        File.WriteAllBytes(stale, [1, 2, 3]);
+        File.WriteAllBytes(other, [4, 5, 6]);
+        try
+        {
+            await cache.EnsureAsync(model, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.False(File.Exists(stale));
+            Assert.True(File.Exists(other), "Temporary files of other models must stay.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ModelCache_StoresVerifiedFileAndRejectsWrongHash()
     {
         byte[] content = RandomNumberGenerator.GetBytes(1000);

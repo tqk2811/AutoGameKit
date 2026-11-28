@@ -34,8 +34,11 @@ public sealed class TemplateMatcher : ITemplateMatcher
     /// <summary>Below this side length (coarse pixels) a coarse search is meaningless and is skipped.</summary>
     private const int _minCoarseSide = 8;
 
-    /// <summary>Coarse candidates refined by <see cref="Find"/>.</summary>
-    private const int _coarseCandidatesForFind = 4;
+    /// <summary>A coarse template whose pixel standard deviation is below this is flat: correlation is meaningless.</summary>
+    private const double _flatStdDev = 1.0;
+
+    /// <summary>Size limit of the warned-once set: when full it is cleared, so at worst a warning repeats.</summary>
+    private const int _maxAspectWarnings = 1024;
 
     /// <summary>Upper bound of coarse candidates refined by <see cref="FindAll"/>.</summary>
     private const int _maxCoarseCandidates = 256;
@@ -71,6 +74,7 @@ public sealed class TemplateMatcher : ITemplateMatcher
             throw new ArgumentOutOfRangeException(nameof(template), template.Threshold, "Threshold must be in [0, 1].");
         if (template.CoarseFactor is { } f && f is <= 0 or >= 1)
             throw new ArgumentOutOfRangeException(nameof(template), f, "CoarseFactor must be in (0, 1).");
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(template.CoarseCandidates, "CoarseCandidates");
 
         Size? source = template.SourceResolution ?? _store.GetCropMetadata(template.Path)?.SourceResolution;
         double scaleX = source is { } sx ? (double)image.Size.Width / sx.Width : 1.0;
@@ -88,7 +92,9 @@ public sealed class TemplateMatcher : ITemplateMatcher
         Size originalSize = _store.GetSize(template.Path);
         List<MatchResult> candidates = [];
         CvArray<byte> screen = template.Grayscale ? image.Gray : image.Image;
-        foreach (double step in template.ScaleSteps ?? _defaultScaleSteps)
+        IReadOnlyList<double> steps = template.ScaleSteps ?? _defaultScaleSteps;
+        int stepCount = steps.Count;
+        foreach (double step in steps)
         {
             Size size = new(
                 (int)Math.Round(originalSize.Width * sizeX * step),
@@ -96,31 +102,45 @@ public sealed class TemplateMatcher : ITemplateMatcher
             if (size.Width < 1 || size.Height < 1 || size.Width > region.Width || size.Height > region.Height)
                 continue;
 
-            using TemplateLease scaled = _store.Acquire(template.Path, size, template.Grayscale);
-            bool coarse = template.CoarseFactor is { } factor && Math.Min(size.Width, size.Height) * factor >= _minCoarseSide;
-            IEnumerable<Rectangle> areas = coarse
-                ? CoarseCandidates(image, template, region, size, template.CoarseFactor!.Value,
-                    findAll ? Math.Min(maxResults, _maxCoarseCandidates) : _coarseCandidatesForFind)
-                : [region];
-            foreach (Rectangle area in areas)
-            {
-                // A coarse area holds one candidate; the full region may hold many.
-                foreach (OpenCvFindResult hit in Match(screen, area, scaled.Image, template.Threshold, findAll && !coarse))
-                {
-                    // OpenCvHelper.Point is the CENTER: top-left + size / 2 (integer division), score in [-1, 1].
-                    Point location = new(hit.Point.X - size.Width / 2 + area.X, hit.Point.Y - size.Height / 2 + area.Y);
-                    candidates.Add(new MatchResult(new Rectangle(location, size), Math.Clamp(hit.Percent, 0, 1), (double)size.Width / originalSize.Width));
-                }
-            }
+            // Derived copies this search keeps per template: a store limit below it would evict them every call.
+            int variantsNeeded = stepCount * (template.CoarseFactor is null ? 1 : 2) * (template.Grayscale ? 2 : 1);
+            using TemplateLease scaled = _store.Acquire(template.Path, size, template.Grayscale, variantsNeeded);
+            bool wantCoarse = template.CoarseFactor is { } factor && Math.Min(size.Width, size.Height) * factor >= _minCoarseSide;
+            // Null: no coarse pass for this size (too small, flat, ...): the whole region is matched.
+            List<Rectangle>? coarseAreas = wantCoarse
+                ? CoarseCandidates(image, template, region, size, template.CoarseFactor!.Value, variantsNeeded,
+                    findAll ? Math.Min(maxResults, _maxCoarseCandidates) : template.CoarseCandidates)
+                : null;
+            bool coarse = coarseAreas is not null;
+            int before = candidates.Count;
+            foreach (Rectangle area in coarseAreas ?? [region])
+                AddHits(candidates, screen, area, scaled.Image, template.Threshold, findAll && !coarse, size, originalSize);
+            if (coarse && !findAll && template.CoarseFallbackToFull && candidates.Count == before)
+                AddHits(candidates, screen, region, scaled.Image, template.Threshold, findAll: false, size, originalSize);
         }
         return SuppressOverlaps(candidates, maxResults);
     }
 
+    /// <summary>Matches inside <paramref name="area"/> and adds the hits, in screen coordinates, to <paramref name="candidates"/>.</summary>
+    private static void AddHits(List<MatchResult> candidates, CvArray<byte> screen, Rectangle area, CvArray<byte> template,
+        double threshold, bool findAll, Size size, Size originalSize)
+    {
+        // A coarse area holds one candidate; the full region may hold many.
+        foreach (OpenCvFindResult hit in Match(screen, area, template, threshold, findAll))
+        {
+            // OpenCvHelper.Point is the CENTER: top-left + size / 2 (integer division), score in [-1, 1].
+            Point location = new(hit.Point.X - size.Width / 2 + area.X, hit.Point.Y - size.Height / 2 + area.Y);
+            candidates.Add(new MatchResult(new Rectangle(location, size), Math.Clamp(hit.Percent, 0, 1), (double)size.Width / originalSize.Width));
+        }
+    }
+
     /// <summary>
     /// Full-size areas worth refining: peaks of a match on the downscaled screen and template,
-    /// each grown by the rounding error of the coarse level.
+    /// each grown by the rounding error of the coarse level. Null when a coarse pass makes no sense here
+    /// (template too big for the coarse region, or flat), so the caller matches the whole region.
     /// </summary>
-    private List<Rectangle> CoarseCandidates(SearchImage image, TemplateImage template, Rectangle region, Size size, double factor, int maxCandidates)
+    private List<Rectangle>? CoarseCandidates(SearchImage image, TemplateImage template, Rectangle region, Size size, double factor,
+        int variantsNeeded, int maxCandidates)
     {
         CvArray<byte> small = image.GetScaled(factor, template.Grayscale);
         Rectangle coarseRegion = Rectangle.Intersect(new Rectangle(Point.Empty, small.Size), Rectangle.FromLTRB(
@@ -128,9 +148,13 @@ public sealed class TemplateMatcher : ITemplateMatcher
             (int)Math.Ceiling(region.Right * factor), (int)Math.Ceiling(region.Bottom * factor)));
         Size coarseSize = new(Math.Max(1, (int)Math.Round(size.Width * factor)), Math.Max(1, (int)Math.Round(size.Height * factor)));
         if (coarseSize.Width > coarseRegion.Width || coarseSize.Height > coarseRegion.Height)
-            return [region];
+            return null;
 
-        using TemplateLease coarseTemplate = _store.Acquire(template.Path, coarseSize, template.Grayscale);
+        using TemplateLease coarseTemplate = _store.Acquire(template.Path, coarseSize, template.Grayscale, variantsNeeded);
+        MCvScalar mean = default, stdDev = default;
+        CvInvoke.MeanStdDev(AsMat(coarseTemplate.Image), ref mean, ref stdDev);
+        if (Math.Max(stdDev.V0, Math.Max(stdDev.V1, stdDev.V2)) < _flatStdDev)
+            return null;
         using Mat view = new(AsMat(small), coarseRegion);
         using Mat map = new();
         CvInvoke.MatchTemplate(view, AsMat(coarseTemplate.Image), map, TemplateMatchingType.CcoeffNormed);
@@ -189,7 +213,12 @@ public sealed class TemplateMatcher : ITemplateMatcher
 
     private void WarnOnAspectMismatch(string path, Size source, Size screen, double scaleX, double scaleY)
     {
-        if (Math.Abs(scaleX / scaleY - 1) <= _aspectTolerance || !_aspectWarnings.TryAdd((path, source, screen), 0))
+        if (Math.Abs(scaleX / scaleY - 1) <= _aspectTolerance)
+            return;
+        // Bounded: many distinct templates or resolutions must not grow it forever.
+        if (_aspectWarnings.Count >= _maxAspectWarnings)
+            _aspectWarnings.Clear();
+        if (!_aspectWarnings.TryAdd((path, source, screen), 0))
             return;
         _logger.LogWarning(
             "Template '{Path}' was cropped at {SourceWidth}x{SourceHeight} but the screen is {Width}x{Height} (different aspect ratio); matching may need ScaleSteps or another ScaleMode.",
