@@ -22,7 +22,9 @@ namespace AutoGameKit.Editor.Mcp;
 /// (<c>Authorization: Bearer &lt;key&gt;</c> or <c>X-Api-Key</c>; accepted when either one is right). A key set for
 /// localhost is checked too.</item>
 /// <item>On loopback, requests whose <c>Host</c> is not a loopback name, or whose <c>Origin</c> (when sent) is not a
-/// loopback origin, get 403: a web page cannot reach the server through DNS rebinding. ModelContextProtocol.AspNetCore
+/// loopback origin, get 403: a web page cannot reach the server through DNS rebinding. The port is not compared: a
+/// page served from any <c>localhost:&lt;port&gt;</c> (another local app or dev server) is accepted, so on shared
+/// machines set an API key. ModelContextProtocol.AspNetCore
 /// 2.4.0 does not check either header itself. A missing <c>Origin</c> is allowed (CLI clients do not send it).</item>
 /// <item>Run tools (<see cref="RunTools"/>) only run on devices allowed by <see cref="McpRunPolicy"/>, and are not
 /// offered outside localhost unless <see cref="EditorSettings.McpRunOutsideLocalhost"/> is on.</item>
