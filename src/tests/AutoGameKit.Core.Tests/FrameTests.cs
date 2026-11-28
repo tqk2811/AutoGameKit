@@ -30,4 +30,21 @@ public class FrameTests
         Assert.Equal(2, detached.Width);
         Assert.Throws<ObjectDisposedException>(() => frame.Image);
     }
+
+    [Fact]
+    public void Clone_CopiesPixelsAndMetadataIntoIndependentBitmap()
+    {
+        using Bitmap bitmap = new(4, 3);
+        bitmap.SetPixel(1, 2, Color.FromArgb(255, 10, 20, 30));
+        DateTimeOffset at = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        using Frame frame = new(bitmap.Clone(new Rectangle(0, 0, 4, 3), bitmap.PixelFormat), "Windows:0x1", at);
+
+        using Frame copy = frame.Clone();
+        frame.Dispose();
+
+        Assert.Equal(new Size(4, 3), copy.Size);
+        Assert.Equal("Windows:0x1", copy.DeviceKey);
+        Assert.Equal(at, copy.CapturedAt);
+        Assert.Equal(Color.FromArgb(255, 10, 20, 30).ToArgb(), copy.Image.GetPixel(1, 2).ToArgb());
+    }
 }

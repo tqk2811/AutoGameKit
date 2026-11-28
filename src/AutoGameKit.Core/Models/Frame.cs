@@ -8,6 +8,13 @@ namespace AutoGameKit.Core.Models;
 /// Owns <see cref="Image"/>: disposing the frame disposes the bitmap. Call <see cref="DetachImage"/>
 /// to take ownership of the bitmap and keep it after the frame is disposed.
 /// </para>
+/// <para>
+/// Thread safety: <see cref="System.Drawing.Bitmap"/> (GDI+) is not thread safe, not even for reads:
+/// two threads calling <c>GetPixel</c>/<c>LockBits</c> on the same bitmap at once throw
+/// "Object is currently in use elsewhere". Only one thread may use <see cref="Image"/> at a time; to
+/// work on a frame from several threads, give each its own copy with <see cref="Clone"/>.
+/// <see cref="Size"/>, <see cref="DeviceKey"/> and <see cref="CapturedAt"/> are immutable and safe.
+/// </para>
 /// </summary>
 public sealed class Frame : IDisposable
 {
@@ -37,6 +44,17 @@ public sealed class Frame : IDisposable
 
     /// <summary>When the image was captured.</summary>
     public DateTimeOffset CapturedAt { get; }
+
+    /// <summary>
+    /// Deep copy with its own bitmap (same size, device key and capture time); the caller owns it.
+    /// Copying reads <see cref="Image"/>, so it must not run while another thread uses it.
+    /// </summary>
+    public Frame Clone()
+    {
+        Bitmap source = Image;
+        Bitmap copy = source.Clone(new Rectangle(Point.Empty, source.Size), source.PixelFormat);
+        return new Frame(copy, DeviceKey, CapturedAt);
+    }
 
     /// <summary>Gives the bitmap to the caller, who must dispose it. The frame no longer owns it.</summary>
     public Bitmap DetachImage()
