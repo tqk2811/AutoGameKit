@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<!--
+			Windows only: screen images are System.Drawing.Bitmap, the type TqkLibrary.Automation.Images
+			(Vision, phase 2), TqkLibrary.Scrcpy, TqkLibrary.AdbDotNet and TqkLibrary.WindowCapture all use.
+		-->
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<RootNamespace>AutoGameKit.Core</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="System.Drawing.Common" Version="10.0.8" />
+	</ItemGroup>
+
+</Project>
