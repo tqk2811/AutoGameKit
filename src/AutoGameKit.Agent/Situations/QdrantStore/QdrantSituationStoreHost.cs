@@ -1,4 +1,5 @@
 using AutoGameKit.Qdrant.Hosting;
+using AutoGameKit.Qdrant.Hosting.Models;
 using Microsoft.Extensions.Logging;
 using Qdrant.Client;
 
@@ -62,6 +63,21 @@ public sealed class QdrantSituationStoreHost : IAsyncDisposable
         }
 
         return new QdrantSituationStoreHost(client, processHost, new QdrantSituationStore(client, storeOptions, scoring));
+    }
+
+    /// <summary>
+    /// Local mode: brings qdrant.exe back when the tool that owned it exited (see
+    /// <see cref="QdrantProcessHost.EnsureRunningAsync"/>). Returns false when it had to move to other ports: the
+    /// gRPC client of <see cref="Store"/> still targets the old ones, so dispose this host and open a new one.
+    /// Shared mode: always true (nothing to restart).
+    /// </summary>
+    public async Task<bool> EnsureRunningAsync(CancellationToken cancellationToken = default)
+    {
+        if (_processHost is null)
+            return true;
+        QdrantEndpoint before = _processHost.Endpoint;
+        QdrantEndpoint after = await _processHost.EnsureRunningAsync(cancellationToken).ConfigureAwait(false);
+        return after.GrpcPort == before.GrpcPort && after.Host == before.Host;
     }
 
     public async ValueTask DisposeAsync()

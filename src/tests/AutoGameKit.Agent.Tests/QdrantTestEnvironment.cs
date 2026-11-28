@@ -33,9 +33,10 @@ internal static class QdrantTestEnvironment
             {
                 await provider.EnsureAsync();
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
+            catch (Exception ex) when (IsNetworkFailure(ex))
             {
-                Assert.Skip($"Qdrant {options.Version} not available ({ex.Message}).");
+                // Only "no binary and no network" skips; a hash mismatch or a binary that cannot run --version fails.
+                Assert.Skip($"Qdrant {options.Version} not installed and not downloadable ({ex.Message}).");
             }
 
             return _installDirectory = directory;
@@ -45,6 +46,12 @@ internal static class QdrantTestEnvironment
             DownloadLock.Release();
         }
     }
+
+    /// <summary>HTTP failure, download timeout, or a socket dropped mid-download.</summary>
+    internal static bool IsNetworkFailure(Exception ex)
+        => ex is HttpRequestException
+            || (ex is TaskCanceledException && !TestContext.Current.CancellationToken.IsCancellationRequested)
+            || (ex is IOException && ex.InnerException is System.Net.Sockets.SocketException);
 
     /// <summary>Short temp folder: qdrant.exe is not long-path aware.</summary>
     public static string NewProjectDirectory()
