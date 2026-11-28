@@ -75,6 +75,18 @@ public class StuckOutcomeTests
     }
 
     [Fact]
+    public async Task ExitModuleOutsideTheProjectGraph_IsEscaped()
+    {
+        // Exit Main with "success": leaving the module with a result is a module return, real progress.
+        ObservingHandler handler = new(_ => StuckResolution.ExitModule("success"));
+
+        RunResult result = await CreateSession(handler).RunAsync(Token);
+
+        Assert.Equal(SessionState.Completed, result.State);
+        Assert.Equal([StuckOutcome.Escaped], handler.Outcomes.Select(x => x.Outcome).ToArray());
+    }
+
+    [Fact]
     public async Task SessionEndingBeforeAnyEvidence_IsUnknown()
     {
         // Retry a loop, then the session is stopped before the escape is confirmed.

@@ -735,8 +735,10 @@ public sealed class RunSession
                         done.Outcome = StuckOutcome.Escaped;
                     return Transition.End(SessionState.Completed, resolution.Result, resolution.Note);
                 }
+                // Leaving the module with a result is a module return: real progress (Escaped), like flow.return.
                 string caller = Top.CallerNodeId!;
                 _stack.RemoveAt(_stack.Count - 1);
+                ReportProgress();
                 return Transition.Follow(caller, resolution.Result);
             }
         }
