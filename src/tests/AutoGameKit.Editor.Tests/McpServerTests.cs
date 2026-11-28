@@ -190,6 +190,9 @@ public sealed class McpServerTests
     public async Task Endpoint_ShowsTheBoundAddress()
     {
         using EditorFixture fixture = new();
+        // Binding 0.0.0.0 for real opens a port to the network and makes Windows Firewall ask: opt-in only.
+        Assert.SkipUnless(Environment.GetEnvironmentVariable("AUTOGAMEKIT_NETWORK_TESTS") == "1",
+            "Set AUTOGAMEKIT_NETWORK_TESTS=1 to run (listens on 0.0.0.0).");
         await using McpServerHost host = new(fixture.Session, null);
         await host.StartAsync("0.0.0.0", 0, "secret-key", TestContext.Current.CancellationToken);
 
