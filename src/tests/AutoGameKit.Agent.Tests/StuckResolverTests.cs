@@ -174,9 +174,13 @@ public sealed class StuckResolverTests : IDisposable
         _advisor.Answer = new VisionAdvice { Status = VisionAdviceStatus.GaveUp, AdvisorName = "fake", Explanation = "payment" };
         Assert.Equal(StuckResolutionKind.GaveUp, (await Resolver().ResolveAsync(Request(), ct)).Kind);
 
-        _advisor.Answer = VisionAdvice.Failed("fake", "HTTP 500");
+        _advisor.Answer = VisionAdvice.Failed("fake", "HTTP 500", reachedModel: false);
         StuckResolverResult failed = await Resolver().ResolveAsync(Request(), ct);
         Assert.Equal(StuckResolutionKind.AdvisorFailed, failed.Kind);
+        Assert.False(failed.ReachedModel);
+
+        _advisor.Answer = VisionAdvice.Failed("fake", "refusal", reachedModel: true);
+        Assert.True((await Resolver().ResolveAsync(Request(), ct)).ReachedModel);
         Assert.False(failed.HasActions);
         Assert.Empty(await _store.ListAsync("p1", cancellationToken: ct));
     }

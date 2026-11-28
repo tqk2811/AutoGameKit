@@ -46,8 +46,13 @@ internal sealed class FakeBudget(int remaining) : IAiCallBudget
         return true;
     }
 
+    // Like the real budget, a refund must name a call this budget handed out and not given back yet.
     public void Refund(AiCallTicket ticket)
     {
+        if (!Acquired.Contains(ticket))
+            throw new InvalidOperationException($"Refund of a ticket never acquired: {ticket}");
+        if (Refunded.Contains(ticket))
+            throw new InvalidOperationException($"Ticket refunded twice: {ticket}");
         Refunded.Add(ticket);
         Remaining++;
     }
@@ -238,15 +243,80 @@ public sealed class AgentStuckHandlerTests : IDisposable
     }
 
     [Fact]
-    public async Task AdvisorFailed_RefundsTheCall()
+    public async Task AdvisorFailedBeforeTheModel_RefundsTheCall()
     {
-        _advisor.Answer = (_, _) => Task.FromResult(VisionAdvice.Failed("fake", "http 500"));
+        _advisor.Answer = (_, _) => Task.FromResult(VisionAdvice.Failed("fake", "http 500", reachedModel: false));
 
         StuckResolution resolution = await CreateHandler().HandleAsync(CreateContext(), Token);
 
         Assert.Equal(RuntimeKind.Unresolved, resolution.Kind);
         Assert.Equal(_budget.Acquired, _budget.Refunded);
         Assert.Equal(3, _budget.Remaining);
+    }
+
+    [Fact]
+    public async Task AdvisorFailedAfterTheModelRan_KeepsTheCallCounted()
+    {
+        // Refusal, cut answer, broken JSON, CLI error after running: the model was called (and billed).
+        _advisor.Answer = (_, _) => Task.FromResult(VisionAdvice.Failed("fake", "refusal", reachedModel: true));
+
+        StuckResolution resolution = await CreateHandler().HandleAsync(CreateContext(), Token);
+
+        Assert.Equal(RuntimeKind.Unresolved, resolution.Kind);
+        Assert.Single(_budget.Acquired);
+        Assert.Empty(_budget.Refunded);
+        Assert.Equal(2, _budget.Remaining);
+    }
+
+    [Fact]
+    public async Task GaveUp_KeepsTheCallCounted()
+    {
+        _advisor.Answer = (_, _) => Task.FromResult(new VisionAdvice { Status = VisionAdviceStatus.GaveUp, AdvisorName = "fake", Explanation = "no idea" });
+
+        StuckResolution resolution = await CreateHandler().HandleAsync(CreateContext(), Token);
+
+        Assert.Equal(RuntimeKind.Unresolved, resolution.Kind);
+        Assert.Single(_budget.Acquired);
+        Assert.Empty(_budget.Refunded);
+    }
+
+    [Fact]
+    public async Task CancelledAfterTheAdvisorAnswered_KeepsTheCallCounted_AndThrows()
+    {
+        using CancellationTokenSource cts = new();
+        CancellingStore store = new(cts);
+        AgentStuckHandler handler = new(new FakeEmbedder(), store, _advisor);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => handler.HandleAsync(CreateContext(), cts.Token));
+
+        Assert.Equal(1, _advisor.Calls);
+        Assert.Single(_budget.Acquired);
+        Assert.Empty(_budget.Refunded);
+    }
+
+    [Fact]
+    public void Quota_RefundsItsOwnTicketOnce()
+    {
+        RuntimeBudgetQuota quota = new(_budget);
+        Assert.True(quota.TryAcquire("dev", out _));
+        Assert.False(quota.TryAcquire("dev", out _));
+
+        Assert.True(quota.Refund());
+        Assert.False(quota.Refund());
+
+        AiCallTicket ticket = Assert.Single(_budget.Acquired);
+        Assert.Equal([ticket], _budget.Refunded);
+    }
+
+    [Fact]
+    public void Quota_NeverRefundsOnceTheModelWasReached()
+    {
+        RuntimeBudgetQuota quota = new(_budget);
+        Assert.True(quota.TryAcquire("dev", out _));
+        quota.MarkReachedModel();
+
+        Assert.False(quota.Refund());
+        Assert.Empty(_budget.Refunded);
     }
 
     [Fact]
@@ -305,6 +375,32 @@ public sealed class AgentStuckHandlerTests : IDisposable
         Assert.IsType<AgentStuckHandler>(updated.StuckHandler);
         Assert.Same(services.AiLimiter, updated.AiLimiter);
     }
+}
+
+/// <summary>Store whose save cancels the stuck call (the advisor has already answered by then).</summary>
+internal sealed class CancellingStore(CancellationTokenSource cts) : ISituationStore
+{
+    private readonly InMemorySituationStore _inner = new();
+
+    public Task SaveAsync(SituationRecord record, CancellationToken cancellationToken = default)
+    {
+        cts.Cancel();
+        cancellationToken.ThrowIfCancellationRequested();
+        return _inner.SaveAsync(record, cancellationToken);
+    }
+
+    public Task<SituationRecord?> GetAsync(Guid id, CancellationToken cancellationToken = default) => _inner.GetAsync(id, cancellationToken);
+
+    public Task<IReadOnlyList<SituationMatch>> SearchAsync(SituationQuery query, CancellationToken cancellationToken = default) => _inner.SearchAsync(query, cancellationToken);
+
+    public Task<SituationRecord?> RecordOutcomeAsync(Guid id, bool succeeded, CancellationToken cancellationToken = default) => _inner.RecordOutcomeAsync(id, succeeded, cancellationToken);
+
+    public Task SetStatusAsync(Guid id, SituationStatus status, CancellationToken cancellationToken = default) => _inner.SetStatusAsync(id, status, cancellationToken);
+
+    public Task DeleteAsync(Guid id, CancellationToken cancellationToken = default) => _inner.DeleteAsync(id, cancellationToken);
+
+    public Task<IReadOnlyList<SituationRecord>> ListAsync(string projectId, SituationStatus? status = null, CancellationToken cancellationToken = default)
+        => _inner.ListAsync(projectId, status, cancellationToken);
 }
 
 public sealed class AgentActionConverterTests

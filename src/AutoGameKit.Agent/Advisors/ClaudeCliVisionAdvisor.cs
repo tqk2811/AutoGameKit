@@ -80,7 +80,7 @@ public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
         }
         catch (Win32Exception ex)
         {
-            return VisionAdvice.Failed(Name, $"Could not start '{_options.ExecutablePath}': {ex.Message}");
+            return VisionAdvice.Failed(Name, $"Could not start '{_options.ExecutablePath}': {ex.Message}", reachedModel: false);
         }
 
         return ParseOutput(result, request);
@@ -89,11 +89,11 @@ public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
     internal VisionAdvice ParseOutput(ProcessResult result, VisionAdviceRequest request)
     {
         if (result.TimedOut)
-            return VisionAdvice.Failed(Name, $"claude did not finish within {_options.Timeout.TotalSeconds:0} s.");
+            return VisionAdvice.Failed(Name, $"claude did not finish within {_options.Timeout.TotalSeconds:0} s.", reachedModel: true);
 
         string? envelope = AdviceResponseParser.ExtractJsonObject(result.StandardOutput);
         if (envelope is null)
-            return VisionAdvice.Failed(Name, $"claude exited with {result.ExitCode} without JSON output: {Tail(result.StandardError)}");
+            return VisionAdvice.Failed(Name, $"claude exited with {result.ExitCode} without JSON output: {Tail(result.StandardError)}", reachedModel: true);
 
         try
         {
@@ -102,12 +102,12 @@ public sealed class ClaudeCliVisionAdvisor : IVisionAdvisor
             bool isError = root.TryGetProperty("is_error", out JsonElement error) && error.ValueKind == JsonValueKind.True;
             string? text = root.TryGetProperty("result", out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
             if (isError || result.ExitCode != 0)
-                return VisionAdvice.Failed(Name, $"claude reported an error (exit {result.ExitCode}): {Tail(text ?? result.StandardError)}");
+                return VisionAdvice.Failed(Name, $"claude reported an error (exit {result.ExitCode}): {Tail(text ?? result.StandardError)}", reachedModel: true);
             return AdviceResponseParser.Parse(Name, text, request, _sanitizer);
         }
         catch (JsonException ex)
         {
-            return VisionAdvice.Failed(Name, "claude output is not JSON: " + ex.Message);
+            return VisionAdvice.Failed(Name, "claude output is not JSON: " + ex.Message, reachedModel: true);
         }
     }
 

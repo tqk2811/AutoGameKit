@@ -19,8 +19,10 @@ namespace AutoGameKit.Runtime.Agent;
 /// <list type="bullet">
 /// <item>Each call builds its own <see cref="StuckResolver"/> whose AI quota is the call's <see cref="StuckContext.AiBudget"/>:
 /// a replayed stored pattern takes nothing, an AI call takes one unit.</item>
-/// <item>The unit is refunded when the advisor failed (<see cref="AgentKind.AdvisorFailed"/>), threw, or was cancelled.
-/// A "gave up" answer or new advice was a real model call and stays counted.</item>
+/// <item>The unit is refunded only while the request has not reached the model: the advisor failed before sending it
+/// (<see cref="AgentKind.AdvisorFailed"/> with <see cref="VisionAdvice.ReachedModel"/> false), threw, or was cancelled
+/// before answering. Once the advisor answered with the model reached (new advice, "gave up", refusal, cut or broken
+/// answer...) the unit stays counted, even when the call is cancelled afterwards.</item>
 /// <item>Jumps are checked against <see cref="StuckContext.AvailableNodes"/> (sanitizer, then converter); they stay in the stuck graph.
 /// The store is searched in the stuck graph only (a null module is the project graph); a stored pattern of another
 /// module (store searched with <see cref="StuckResolverOptions.MatchModule"/> off) keeps its device actions but loses its jumps.</item>
@@ -85,7 +87,8 @@ public sealed class AgentStuckHandler : IStuckHandler
             return StuckResolution.Unresolved("Agent: no stuck screen to look at.");
 
         RuntimeBudgetQuota quota = new(context.AiBudget);
-        StuckResolver resolver = new(_embedder, _store, quota, _advisor, _options, _loggerFactory.CreateLogger<StuckResolver>(), _timeProvider, _sanitizer);
+        IVisionAdvisor? advisor = _advisor is null ? null : new QuotaTrackingAdvisor(_advisor, quota);
+        StuckResolver resolver = new(_embedder, _store, quota, advisor, _options, _loggerFactory.CreateLogger<StuckResolver>(), _timeProvider, _sanitizer);
         StuckResolverResult result;
         try
         {
@@ -103,7 +106,7 @@ public sealed class AgentStuckHandler : IStuckHandler
             return StuckResolution.Unresolved("Agent error: " + ex.Message);
         }
 
-        if (result.Kind == AgentKind.AdvisorFailed)
+        if (result.Kind == AgentKind.AdvisorFailed && !result.ReachedModel)
             quota.Refund();
         if (!result.HasActions)
             return StuckResolution.Unresolved($"{NotePrefix}: {result.Kind} {result.Explanation}".TrimEnd());

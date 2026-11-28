@@ -118,10 +118,10 @@ public sealed class StuckResolver
         switch (advice.Status)
         {
             case VisionAdviceStatus.GaveUp:
-                return new StuckResolverResult { Kind = StuckResolutionKind.GaveUp, Explanation = _sanitizer.TrimExplanation(advice.Explanation), Source = advice.AdvisorName };
+                return new StuckResolverResult { Kind = StuckResolutionKind.GaveUp, ReachedModel = true, Explanation = _sanitizer.TrimExplanation(advice.Explanation), Source = advice.AdvisorName };
             case VisionAdviceStatus.Failed:
                 _logger.LogWarning("Vision advisor {Advisor} failed: {Reason}", advice.AdvisorName, advice.Explanation);
-                return new StuckResolverResult { Kind = StuckResolutionKind.AdvisorFailed, Explanation = advice.Explanation, Source = advice.AdvisorName };
+                return new StuckResolverResult { Kind = StuckResolutionKind.AdvisorFailed, ReachedModel = advice.ReachedModel, Explanation = advice.Explanation, Source = advice.AdvisorName };
         }
 
         var id = Guid.NewGuid();
@@ -155,6 +155,7 @@ public sealed class StuckResolver
         return new StuckResolverResult
         {
             Kind = StuckResolutionKind.NewAdvice,
+            ReachedModel = true,
             Actions = adviceActions,
             SituationId = savedId,
             Explanation = adviceExplanation,
