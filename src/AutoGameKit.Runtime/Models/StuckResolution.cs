@@ -35,6 +35,13 @@ public sealed record StuckResolution
     /// <summary>Free text for logs and history (where the resolution came from, why).</summary>
     public string? Note { get; init; }
 
+    /// <summary>
+    /// The handler's own data, handed back untouched to <see cref="Interfaces.IStuckOutcomeObserver"/> (e.g. the id of the
+    /// stored situation it replayed). Not serialized, not shown.
+    /// </summary>
+    [JsonIgnore]
+    public object? Tag { get; init; }
+
     public static StuckResolution Unresolved(string? note = null) => new() { Kind = StuckResolutionKind.Unresolved, Note = note };
 
     public static StuckResolution Stop(string? note = null) => new() { Kind = StuckResolutionKind.Stop, Note = note };

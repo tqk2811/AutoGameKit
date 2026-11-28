@@ -78,17 +78,18 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor, IDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return VisionAdvice.Failed(Name, $"Claude API did not answer within {_options.Timeout.TotalSeconds:0} s.");
+            // The request was sent: the model may have run (and been billed) before the timeout.
+            return VisionAdvice.Failed(Name, $"Claude API did not answer within {_options.Timeout.TotalSeconds:0} s.", reachedModel: true);
         }
         catch (AnthropicApiException ex)
         {
             _logger.LogWarning("Claude API returned {Status}", (int)ex.StatusCode);
-            return VisionAdvice.Failed(Name, $"Claude API HTTP {(int)ex.StatusCode}: {Truncate(ex.Message)}");
+            return VisionAdvice.Failed(Name, $"Claude API HTTP {(int)ex.StatusCode}: {Truncate(ex.Message)}", reachedModel: false);
         }
         catch (Exception ex) when (ex is AnthropicException or HttpRequestException)
         {
             _logger.LogWarning("Claude API call failed: {Error}", ex.GetType().Name);
-            return VisionAdvice.Failed(Name, "Claude API call failed: " + Truncate(ex.Message));
+            return VisionAdvice.Failed(Name, "Claude API call failed: " + Truncate(ex.Message), reachedModel: false);
         }
     }
 
@@ -126,10 +127,10 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor, IDisposable
         if (stopReason == "refusal")
         {
             string detail = response.StopDetails?.Explanation is { Length: > 0 } explanation ? ": " + Truncate(explanation) : ".";
-            return VisionAdvice.Failed(Name, "Claude declined the request (stop_reason refusal)" + detail);
+            return VisionAdvice.Failed(Name, "Claude declined the request (stop_reason refusal)" + detail, reachedModel: true);
         }
         if (stopReason == "max_tokens")
-            return VisionAdvice.Failed(Name, "Claude answer was cut at max_tokens.");
+            return VisionAdvice.Failed(Name, "Claude answer was cut at max_tokens.", reachedModel: true);
 
         var text = new StringBuilder();
         foreach (BetaContentBlock block in response.Content)

@@ -14,12 +14,25 @@ namespace AutoGameKit.Graph.Compilation;
 /// </summary>
 public sealed class CompiledProject
 {
-    private CompiledProject(ProjectSnapshot snapshot, CompiledGraph graph, FrozenDictionary<string, CompiledGraph> modules)
+    private CompiledProject(ProjectSnapshot snapshot, CompiledGraph graph, FrozenDictionary<string, CompiledGraph> modules, string? projectDirectory)
     {
         Snapshot = snapshot;
         Graph = graph;
         Modules = modules;
+        ProjectDirectory = projectDirectory;
     }
+
+    /// <summary>
+    /// Folder of the project on disk (<c>ProjectFolder.RootPath</c>), for files a run writes next to the project
+    /// (situation screenshots of the Agent). Null when unknown (project never saved, built in memory).
+    /// <para>Set at compile time, not on <see cref="ProjectSnapshot"/>: a snapshot is the document state, which can be
+    /// saved to another folder later without a new revision; the caller that runs it knows the folder.</para>
+    /// </summary>
+    public string? ProjectDirectory { get; }
+
+    /// <summary>The same compiled project with another <see cref="ProjectDirectory"/>.</summary>
+    public CompiledProject WithProjectDirectory(string? projectDirectory)
+        => new(Snapshot, Graph, Modules, projectDirectory);
 
     public ProjectSnapshot Snapshot { get; }
 
@@ -38,8 +51,9 @@ public sealed class CompiledProject
     /// when it was made with <paramref name="registry"/>; otherwise the project is validated again
     /// with it (the compiled project then carries that fresh report).
     /// </summary>
+    /// <param name="projectDirectory">See <see cref="ProjectDirectory"/>.</param>
     /// <exception cref="InvalidOperationException">The project has blocking issues: Runtime must not run it.</exception>
-    public static CompiledProject Compile(ProjectSnapshot snapshot, CommandRegistry registry)
+    public static CompiledProject Compile(ProjectSnapshot snapshot, CommandRegistry registry, string? projectDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(registry);
@@ -67,6 +81,6 @@ public sealed class CompiledProject
                 }
             }
         }
-        return new CompiledProject(snapshot, graph, modules);
+        return new CompiledProject(snapshot, graph, modules, projectDirectory);
     }
 }

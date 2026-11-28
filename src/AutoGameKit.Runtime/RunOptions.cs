@@ -54,6 +54,21 @@ public sealed record RunOptions
     /// <summary>Longest one <see cref="Interfaces.IStuckHandler.HandleAsync"/> call may take; past it the stuck is unresolved. Null = no limit.</summary>
     public TimeSpan? StuckHandlerTimeout { get; init; } = TimeSpan.FromMinutes(3);
 
+    /// <summary>
+    /// Longest one <see cref="Interfaces.IStuckOutcomeObserver.OnOutcomeAsync"/> call may hold the session; past it the
+    /// session moves on (the call is cancelled and abandoned). Zero or negative: the observer is never called.
+    /// </summary>
+    public TimeSpan StuckOutcomeTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// A resolution of an endless loop or no progress (<see cref="Enums.StuckReason.RepeatedState"/>,
+    /// <see cref="Enums.StuckReason.NoProgress"/>) counts as escaped only after real progress, a screen different from
+    /// the stuck one, or this many steps without a new stuck; a new loop or no progress before that is
+    /// <see cref="Enums.StuckOutcome.StuckAgain"/>, whichever node reports it. 0 or less = <see cref="MaxCycleLength"/>
+    /// times <see cref="MaxCycleRepeats"/> (at least 2), long enough for the loop to be detected again.
+    /// </summary>
+    public int StuckEscapeSteps { get; init; }
+
     /// <summary>Steps kept in <see cref="RunSession.History"/>.</summary>
     public int HistoryCapacity { get; init; } = 1000;
 

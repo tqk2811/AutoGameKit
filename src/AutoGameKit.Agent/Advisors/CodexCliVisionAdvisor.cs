@@ -73,7 +73,7 @@ public sealed class CodexCliVisionAdvisor : IVisionAdvisor
         }
         catch (Win32Exception ex)
         {
-            return VisionAdvice.Failed(Name, $"Could not start '{_options.ExecutablePath}': {ex.Message}");
+            return VisionAdvice.Failed(Name, $"Could not start '{_options.ExecutablePath}': {ex.Message}", reachedModel: false);
         }
 
         string? lastMessage = File.Exists(lastMessagePath) ? await File.ReadAllTextAsync(lastMessagePath, cancellationToken).ConfigureAwait(false) : null;
@@ -83,9 +83,9 @@ public sealed class CodexCliVisionAdvisor : IVisionAdvisor
     internal VisionAdvice ParseOutput(ProcessResult result, string? lastMessage, VisionAdviceRequest request)
     {
         if (result.TimedOut)
-            return VisionAdvice.Failed(Name, $"codex did not finish within {_options.Timeout.TotalSeconds:0} s.");
+            return VisionAdvice.Failed(Name, $"codex did not finish within {_options.Timeout.TotalSeconds:0} s.", reachedModel: true);
         if (result.ExitCode != 0)
-            return VisionAdvice.Failed(Name, $"codex exited with {result.ExitCode}: {Tail(result.StandardError)}");
+            return VisionAdvice.Failed(Name, $"codex exited with {result.ExitCode}: {Tail(result.StandardError)}", reachedModel: true);
         return AdviceResponseParser.Parse(Name, string.IsNullOrWhiteSpace(lastMessage) ? result.StandardOutput : lastMessage, request, _sanitizer);
     }
 

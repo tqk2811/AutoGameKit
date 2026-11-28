@@ -9,6 +9,7 @@ namespace AutoGameKit.Agent.Advisors;
 /// Turns the model's JSON answer (see <see cref="AdvicePrompt.ResponseSchemaJson"/>) into a <see cref="VisionAdvice"/>:
 /// tolerates a code fence or text around the object, converts pixel coordinates to 0..1, then runs the actions
 /// through <see cref="AgentActionSanitizer"/> (count, waits, keys, text, jump targets) and cuts the explanation.
+/// The text is the model's answer, so every result has <see cref="VisionAdvice.ReachedModel"/> true.
 /// </summary>
 public static class AdviceResponseParser
 {
@@ -21,7 +22,7 @@ public static class AdviceResponseParser
         SituationContext context = request.Context;
         string? json = ExtractJsonObject(modelText);
         if (json is null)
-            return VisionAdvice.Failed(advisorName, "Advisor answer contains no JSON object.");
+            return VisionAdvice.Failed(advisorName, "Advisor answer contains no JSON object.", reachedModel: true);
 
         try
         {
@@ -46,7 +47,7 @@ public static class AdviceResponseParser
             if (status.Equals("give_up", StringComparison.OrdinalIgnoreCase))
                 return new VisionAdvice { Status = VisionAdviceStatus.GaveUp, AdvisorName = advisorName, Explanation = explanation };
             if (!status.Equals("resolved", StringComparison.OrdinalIgnoreCase))
-                return VisionAdvice.Failed(advisorName, $"Unknown advisor status '{status}'.");
+                return VisionAdvice.Failed(advisorName, $"Unknown advisor status '{status}'.", reachedModel: true);
             if (actions.Count == 0)
                 return new VisionAdvice { Status = VisionAdviceStatus.GaveUp, AdvisorName = advisorName, Explanation = explanation ?? "No usable action." };
 
@@ -54,7 +55,7 @@ public static class AdviceResponseParser
         }
         catch (JsonException ex)
         {
-            return VisionAdvice.Failed(advisorName, "Advisor answer is not valid JSON: " + ex.Message);
+            return VisionAdvice.Failed(advisorName, "Advisor answer is not valid JSON: " + ex.Message, reachedModel: true);
         }
     }
 

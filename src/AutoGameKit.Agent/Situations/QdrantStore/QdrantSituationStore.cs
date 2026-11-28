@@ -85,6 +85,8 @@ public sealed class QdrantSituationStore : ISituationStore
         filter.Must.Add(Conditions.MatchKeyword(ProjectIdKey, query.ProjectId));
         if (query.ModuleId is not null)
             filter.Must.Add(Conditions.MatchKeyword(ModuleIdKey, query.ModuleId));
+        else if (query.MatchModule)
+            filter.Must.Add(Conditions.IsEmpty(ModuleIdKey)); // project graph: saved without module_id
         List<string> statuses = [SituationStatus.Approved.ToString()];
         if (query.IncludePending)
             statuses.Add(SituationStatus.Pending.ToString());

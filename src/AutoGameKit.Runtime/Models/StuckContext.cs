@@ -17,6 +17,9 @@ public sealed record StuckContext
 
     public required string ProjectName { get; init; }
 
+    /// <summary>Folder of the running project on disk (<see cref="Graph.Compilation.CompiledProject.ProjectDirectory"/>); null when unknown.</summary>
+    public string? ProjectDirectory { get; init; }
+
     /// <summary>Revision of the compiled project snapshot.</summary>
     public required long Revision { get; init; }
 
@@ -30,6 +33,9 @@ public sealed record StuckContext
     public required string NodeId { get; init; }
 
     public required string NodeType { get; init; }
+
+    /// <summary>Node ids of the stuck graph (module or project graph): the targets a <see cref="StuckResolution.JumpTo"/> with a null module may name.</summary>
+    public IReadOnlyList<string> AvailableNodes { get; init; } = [];
 
     /// <summary>Branch returned by the node when the reason is an unconnected branch.</summary>
     public string? Branch { get; init; }

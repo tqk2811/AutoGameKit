@@ -168,6 +168,7 @@ public sealed class ClaudeApiVisionAdvisorTests
 
         Assert.Equal(VisionAdviceStatus.Failed, advice.Status);
         Assert.Contains("401", advice.Explanation);
+        Assert.False(advice.ReachedModel);
         Assert.DoesNotContain(SecretKey, advice.Explanation);
         Assert.False(handler.Request!.Headers.Contains("anthropic-beta") && handler.Request.Headers.GetValues("anthropic-beta").Any(x => x.Contains("server-side-fallback")));
         using JsonDocument body = JsonDocument.Parse(handler.Body!);
@@ -183,6 +184,7 @@ public sealed class ClaudeApiVisionAdvisorTests
         VisionAdvice advice = await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken);
         Assert.Equal(VisionAdviceStatus.Failed, advice.Status);
         Assert.Contains("refusal", advice.Explanation);
+        Assert.True(advice.ReachedModel);
     }
 
     [Fact]
@@ -299,8 +301,23 @@ public sealed class CliAdvisorTests
     public async Task ClaudeCli_MissingExecutable_Fails()
     {
         var advisor = new ClaudeCliVisionAdvisor(new ProcessRunner(), new ClaudeCliOptions { ExecutablePath = "agk-no-such-cli-" + Guid.NewGuid().ToString("N") });
-        Assert.Equal(VisionAdviceStatus.Failed, (await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken)).Status);
+        VisionAdvice advice = await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken);
+        Assert.Equal(VisionAdviceStatus.Failed, advice.Status);
+        Assert.False(advice.ReachedModel);
     }
+
+    [Fact]
+    public void ClaudeCli_ErrorAfterRunning_ReachedTheModel()
+    {
+        var advisor = new ClaudeCliVisionAdvisor(new FakeProcessRunner(_ => throw new InvalidOperationException()), new ClaudeCliOptions());
+        VisionAdvice advice = advisor.ParseOutput(new ProcessResult { ExitCode = 1, StandardOutput = "", StandardError = "boom" }, AdvisorTestData.Request());
+        Assert.Equal(VisionAdviceStatus.Failed, advice.Status);
+        Assert.True(advice.ReachedModel);
+    }
+
+    [Fact]
+    public void Parse_BadJson_ReachedTheModel()
+        => Assert.True(AdviceResponseParser.Parse("t", "{not json", AdvisorTestData.Request()).ReachedModel);
 }
 
 public sealed class ProcessRunnerTests

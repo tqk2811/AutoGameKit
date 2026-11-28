@@ -121,5 +121,5 @@ internal sealed class ProgressMonitor
         _lastProgress = _lastProgress + waited > now ? now : _lastProgress + waited;
     }
 
-    private bool IsSameScreen(ulong a, ulong b) => BitOperations.PopCount(a ^ b) <= _sameScreenMaxBits;
+    public bool IsSameScreen(ulong a, ulong b) => BitOperations.PopCount(a ^ b) <= _sameScreenMaxBits;
 }
