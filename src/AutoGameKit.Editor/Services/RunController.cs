@@ -44,6 +44,7 @@ public sealed class RunController : IAsyncDisposable
     private Task? _run;
     private string? _selectedDeviceKey;
     private GraphDocument? _runDocument;
+    private RunSession? _lastSession;
 
     /// <param name="providers">Device providers (Android, Windows); the manager built on them is owned.</param>
     public RunController(EditorSession session, Func<EditorSettings> settings, IEnumerable<IDeviceProvider> providers,
@@ -93,7 +94,11 @@ public sealed class RunController : IAsyncDisposable
     }
 
     /// <summary>Session of the current or last run (history, variables).</summary>
-    public RunSession? LastSession { get; private set; }
+    public RunSession? LastSession
+    {
+        get => Volatile.Read(ref _lastSession);
+        private set => Volatile.Write(ref _lastSession, value);
+    }
 
     public Task<IReadOnlyList<DeviceInfo>> ListDevicesAsync(CancellationToken cancellationToken = default)
         => _devices.ListAsync(cancellationToken);

@@ -170,6 +170,33 @@ public sealed class McpServerTests
         Assert.Equal("Test project", project.GetProperty("name").GetString());
     }
 
+    [Fact]
+    public async Task ApiKey_WrongXApiKeyButRightBearer_IsAccepted()
+    {
+        using EditorFixture fixture = new();
+        await using McpServerHost host = new(fixture.Session, null);
+        await host.StartAsync("127.0.0.1", 0, "secret-key", TestContext.Current.CancellationToken);
+
+        await using McpClient client = await ConnectAsync(host.Endpoint!, new Dictionary<string, string>
+        {
+            ["X-Api-Key"] = "stale-key",
+            ["Authorization"] = "Bearer secret-key",
+        });
+        JsonElement project = await CallAsync(client, "get_project", new());
+        Assert.Equal("Test project", project.GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task Endpoint_ShowsTheBoundAddress()
+    {
+        using EditorFixture fixture = new();
+        await using McpServerHost host = new(fixture.Session, null);
+        await host.StartAsync("0.0.0.0", 0, "secret-key", TestContext.Current.CancellationToken);
+
+        Assert.Equal("0.0.0.0", host.Endpoint!.Host);
+        Assert.Equal(McpServerHost.EndpointPath, host.Endpoint.AbsolutePath);
+    }
+
     private static async Task<McpClient> ConnectAsync(Uri endpoint, Dictionary<string, string>? headers = null)
     {
         HttpClientTransport transport = new(new HttpClientTransportOptions

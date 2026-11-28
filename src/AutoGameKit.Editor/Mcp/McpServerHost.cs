@@ -19,7 +19,8 @@ namespace AutoGameKit.Editor.Mcp;
 /// Editor is open and edits the same <see cref="EditorSession"/> (Plan 8, 8.2).
 /// <list type="bullet">
 /// <item>Listens on localhost by default; any other address requires an API key, checked on every request
-/// (<c>Authorization: Bearer &lt;key&gt;</c> or <c>X-Api-Key</c>). A key set for localhost is checked too.</item>
+/// (<c>Authorization: Bearer &lt;key&gt;</c> or <c>X-Api-Key</c>; accepted when either one is right). A key set for
+/// localhost is checked too.</item>
 /// <item>On loopback, requests whose <c>Host</c> is not a loopback name, or whose <c>Origin</c> (when sent) is not a
 /// loopback origin, get 403: a web page cannot reach the server through DNS rebinding. ModelContextProtocol.AspNetCore
 /// 2.4.0 does not check either header itself. A missing <c>Origin</c> is allowed (CLI clients do not send it).</item>
@@ -131,7 +132,8 @@ public sealed class McpServerHost : IAsyncDisposable
         _app = app;
 
         string? bound = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses.FirstOrDefault();
-        Uri baseUri = bound is null ? new Uri($"http://{ip}:{port}") : new Uri(bound.Replace("[::]", "localhost").Replace("0.0.0.0", "localhost"));
+        // The address really bound (0.0.0.0 stays 0.0.0.0: the server is reachable from the network, not only localhost).
+        Uri baseUri = bound is null ? new Uri($"http://{ip}:{port}") : new Uri(bound);
         Endpoint = new Uri(baseUri, EndpointPath);
     }
 
@@ -176,12 +178,17 @@ public sealed class McpServerHost : IAsyncDisposable
         return IPAddress.TryParse(bare, out IPAddress? ip) && IPAddress.IsLoopback(ip);
     }
 
+    /// <summary>True when <c>X-Api-Key</c> or the <c>Authorization: Bearer</c> token matches (either one is enough).</summary>
     private static bool HasKey(HttpRequest request, byte[] expected)
     {
-        string? given = request.Headers["X-Api-Key"].FirstOrDefault();
+        string? apiKey = request.Headers["X-Api-Key"].FirstOrDefault();
         string? authorization = request.Headers.Authorization.FirstOrDefault();
-        if (given is null && authorization is not null && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-            given = authorization["Bearer ".Length..].Trim();
-        return given is not null && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(given), expected);
+        string? bearer = authorization is not null && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? authorization["Bearer ".Length..].Trim()
+            : null;
+        return Matches(apiKey, expected) | Matches(bearer, expected);
     }
+
+    private static bool Matches(string? given, byte[] expected)
+        => given is not null && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(given), expected);
 }
