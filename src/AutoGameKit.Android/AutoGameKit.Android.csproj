@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<RootNamespace>AutoGameKit.Android</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\AutoGameKit.Device\AutoGameKit.Device.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="TqkLibrary.AdbDotNet" Version="1.0.36" />
+		<PackageReference Include="TqkLibrary.Scrcpy" Version="4.1.6" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="AutoGameKit.Android.Tests" />
+	</ItemGroup>
+
+</Project>
