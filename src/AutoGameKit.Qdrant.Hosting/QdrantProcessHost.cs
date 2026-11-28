@@ -1,0 +1,307 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AutoGameKit.Qdrant.Hosting.Helpers;
+using AutoGameKit.Qdrant.Hosting.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AutoGameKit.Qdrant.Hosting;
+
+/// <summary>
+/// Local mode of the situation store (Plan 3.4, 8.1): one <c>qdrant.exe</c> per script project, storage in
+/// <c>&lt;project&gt;/qdrant/</c>, free ports picked at start.
+/// <list type="bullet">
+/// <item>A Qdrant already serving this project (found through <c>qdrant/instance.json</c>) is reused and left running on dispose.</item>
+/// <item>A Qdrant started here lives in a kill-on-close Job Object: it dies with this process even on a crash, and dispose stops it.</item>
+/// <item>An empty storage is filled from <c>snapshots/*.snapshot</c>.</item>
+/// </list>
+/// </summary>
+public sealed class QdrantProcessHost : IAsyncDisposable
+{
+    private const string InstanceFileName = "instance.json";
+    private const string ConfigFileName = "qdrant-autogamekit.yaml";
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ProbeInterval = TimeSpan.FromMilliseconds(300);
+
+    private readonly QdrantHostOptions _options;
+    private readonly HttpClient _http;
+    private readonly ILogger _logger;
+    private readonly QdrantBinaryProvider _binaryProvider;
+
+    private Process? _process;
+    private ChildProcessJob? _job;
+    private QdrantEndpoint? _endpoint;
+    private bool _disposed;
+
+    /// <param name="http">Owned by the caller, not disposed here; used for download, health checks and snapshots.</param>
+    public QdrantProcessHost(QdrantHostOptions options, HttpClient http, ILogger? logger = null)
+    {
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _http = http ?? throw new ArgumentNullException(nameof(http));
+        _logger = logger ?? NullLogger.Instance;
+        _binaryProvider = new QdrantBinaryProvider(options, http, _logger);
+    }
+
+    /// <summary>Endpoint after <see cref="StartAsync"/>.</summary>
+    public QdrantEndpoint Endpoint => _endpoint ?? throw new InvalidOperationException("Qdrant host not started.");
+
+    /// <summary>True when this host started the process (and will stop it); false when it reuses one started by someone else.</summary>
+    public bool IsOwner => _process is not null;
+
+    /// <summary>Snapshot export/restore for this project's Qdrant; valid after <see cref="StartAsync"/>.</summary>
+    public QdrantSnapshotManager Snapshots => new(Endpoint, _options.SnapshotDirectory, _http, _logger);
+
+    private string InstanceFilePath => Path.Combine(_options.DataDirectory, InstanceFileName);
+
+    /// <summary>Reuses or starts Qdrant for the project and waits until it answers its health check.</summary>
+    public async Task<QdrantEndpoint> StartAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_endpoint is not null)
+            return _endpoint;
+
+        QdrantEndpoint? existing = await FindRunningInstanceAsync(cancellationToken).ConfigureAwait(false);
+        if (existing is not null)
+        {
+            _logger.LogInformation("Reusing Qdrant already running for {Project} on HTTP {Port}", _options.ProjectDirectory, existing.HttpPort);
+            return _endpoint = existing;
+        }
+
+        if (!_options.StoragePathFitsMaxPath)
+        {
+            _logger.LogWarning(
+                "Qdrant storage path {Path} is too deep for MAX_PATH: creating collections may fail with 'os error 3'. Move the project to a shallower folder.",
+                _options.StoragePath);
+        }
+
+        string exePath = await _binaryProvider.EnsureAsync(cancellationToken).ConfigureAwait(false);
+        bool storageWasEmpty = IsStorageEmpty();
+
+        int httpPort = _options.HttpPort is > 0 ? _options.HttpPort.Value : FreePortFinder.Find();
+        int grpcPort = _options.GrpcPort is > 0 ? _options.GrpcPort.Value : FreePortFinder.Find(httpPort);
+        var endpoint = new QdrantEndpoint { Host = "127.0.0.1", HttpPort = httpPort, GrpcPort = grpcPort };
+
+        StartProcess(exePath, endpoint);
+        try
+        {
+            await WaitUntilReadyAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            WriteInstanceFile(endpoint);
+            _endpoint = endpoint;
+
+            if (storageWasEmpty && _options.RestoreSnapshotsWhenEmpty)
+                await Snapshots.RestoreAllAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            StopOwnedProcess();
+            _endpoint = null;
+            throw;
+        }
+
+        _logger.LogInformation("Qdrant ready for {Project}: HTTP {Http}, gRPC {Grpc}", _options.ProjectDirectory, httpPort, grpcPort);
+        return endpoint;
+    }
+
+    /// <summary>Health check of an endpoint (2 s timeout).</summary>
+    public async Task<bool> IsHealthyAsync(QdrantEndpoint endpoint, CancellationToken cancellationToken = default)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(ProbeTimeout);
+        try
+        {
+            using var response = await _http.GetAsync(endpoint.HealthAddress, cts.Token).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Stops the process only when this host started it.</summary>
+    public ValueTask DisposeAsync()
+    {
+        if (_disposed)
+            return ValueTask.CompletedTask;
+        _disposed = true;
+        StopOwnedProcess();
+        return ValueTask.CompletedTask;
+    }
+
+    private bool IsStorageEmpty()
+    {
+        string collections = Path.Combine(_options.StoragePath, "collections");
+        return !Directory.Exists(collections) || !Directory.EnumerateFileSystemEntries(collections).Any();
+    }
+
+    private async Task<QdrantEndpoint?> FindRunningInstanceAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(InstanceFilePath))
+            return null;
+
+        QdrantInstanceFile? instance;
+        try
+        {
+            instance = JsonSerializer.Deserialize<QdrantInstanceFile>(await File.ReadAllTextAsync(InstanceFilePath, cancellationToken).ConfigureAwait(false));
+        }
+        catch (JsonException)
+        {
+            instance = null;
+        }
+
+        if (instance is not null && IsProcessAlive(instance.ProcessId))
+        {
+            var endpoint = new QdrantEndpoint { Host = "127.0.0.1", HttpPort = instance.HttpPort, GrpcPort = instance.GrpcPort };
+            if (await IsHealthyAsync(endpoint, cancellationToken).ConfigureAwait(false))
+                return endpoint;
+        }
+
+        // Stale file from a crash: the process (and its storage lock) is gone.
+        TryDelete(InstanceFilePath);
+        return null;
+    }
+
+    private static bool IsProcessAlive(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            return !process.HasExited && process.ProcessName.Equals("qdrant", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private void StartProcess(string exePath, QdrantEndpoint endpoint)
+    {
+        string configPath = WriteConfigFile(endpoint);
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = exePath,
+            WorkingDirectory = _options.DataDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        startInfo.ArgumentList.Add("--config-path");
+        startInfo.ArgumentList.Add(configPath);
+
+        _job = new ChildProcessJob();
+        _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+        // Pipes must be drained or Qdrant blocks once its log fills the pipe buffer.
+        _process.OutputDataReceived += (_, e) => LogQdrantLine(e.Data);
+        _process.ErrorDataReceived += (_, e) => LogQdrantLine(e.Data);
+        _process.Start();
+        _job.Assign(_process);
+        _process.BeginOutputReadLine();
+        _process.BeginErrorReadLine();
+        _logger.LogInformation("Started {Exe} (PID {Pid}) --config-path {Config}", exePath, _process.Id, configPath);
+    }
+
+    private void LogQdrantLine(string? line)
+    {
+        if (!string.IsNullOrWhiteSpace(line))
+            _logger.LogDebug("[qdrant] {Line}", line);
+    }
+
+    private async Task WaitUntilReadyAsync(QdrantEndpoint endpoint, CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.Elapsed < _options.ReadyTimeout)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_process is { HasExited: true })
+            {
+                throw new InvalidOperationException(
+                    $"qdrant.exe exited with code {_process.ExitCode}: port {endpoint.HttpPort}/{endpoint.GrpcPort} taken, or {_options.StoragePath} is locked by another Qdrant.");
+            }
+
+            if (await IsHealthyAsync(endpoint, cancellationToken).ConfigureAwait(false))
+                return;
+            await Task.Delay(ProbeInterval, cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new TimeoutException($"Qdrant did not answer its health check within {_options.ReadyTimeout.TotalSeconds:0} s.");
+    }
+
+    /// <summary>
+    /// Qdrant takes ports and storage path only from a config file (<c>--config-path</c>), so one is written
+    /// per start instead of touching <c>config/config.yaml</c> next to the exe.
+    /// </summary>
+    private string WriteConfigFile(QdrantEndpoint endpoint)
+    {
+        Directory.CreateDirectory(_options.DataDirectory);
+        string configPath = Path.Combine(_options.DataDirectory, ConfigFileName);
+        string yaml = $"""
+            # Written by AutoGameKit.Qdrant.Hosting on every start; manual edits are overwritten.
+            storage:
+              storage_path: {ToYamlString(_options.StoragePath)}
+              snapshots_path: {ToYamlString(Path.Combine(_options.DataDirectory, "snapshots-tmp"))}
+            service:
+              host: 127.0.0.1
+              http_port: {endpoint.HttpPort}
+              grpc_port: {endpoint.GrpcPort}
+            telemetry_disabled: true
+
+            """;
+        File.WriteAllText(configPath, yaml);
+        return configPath;
+    }
+
+    private void WriteInstanceFile(QdrantEndpoint endpoint)
+    {
+        var instance = new QdrantInstanceFile { ProcessId = _process!.Id, HttpPort = endpoint.HttpPort, GrpcPort = endpoint.GrpcPort };
+        File.WriteAllText(InstanceFilePath, JsonSerializer.Serialize(instance));
+    }
+
+    private void StopOwnedProcess()
+    {
+        if (_process is null)
+            return;
+
+        try
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill(entireProcessTree: true);
+                _process.WaitForExit(10_000);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Already gone.
+        }
+        finally
+        {
+            _process.Dispose();
+            _process = null;
+            _job?.Dispose();
+            _job = null;
+            TryDelete(InstanceFilePath);
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>Single-quoted YAML keeps backslashes; inner quotes are doubled.</summary>
+    private static string ToYamlString(string value) => $"'{value.Replace("'", "''")}'";
+}

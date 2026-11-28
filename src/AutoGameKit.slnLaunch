@@ -1,0 +1,12 @@
+[
+  {
+    "Name": "Qdrant",
+    "Projects": [
+      {
+        "Path": "tools\\AutoGameKit.Qdrant.Launcher\\AutoGameKit.Qdrant.Launcher.csproj",
+        "Action": "Start",
+        "DebugTarget": "AutoGameKit.Qdrant.Launcher"
+      }
+    ]
+  }
+]

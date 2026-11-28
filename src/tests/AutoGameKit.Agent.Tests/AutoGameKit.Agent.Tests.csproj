@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\AutoGameKit.Qdrant.Hosting\AutoGameKit.Qdrant.Hosting.csproj" />
+	</ItemGroup>
+
+</Project>

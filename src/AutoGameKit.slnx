@@ -6,6 +6,10 @@
     <Project Path="tests/AutoGameKit.Vision.Tests/AutoGameKit.Vision.Tests.csproj" />
     <Project Path="tests/AutoGameKit.Graph.Tests/AutoGameKit.Graph.Tests.csproj" />
     <Project Path="tests/AutoGameKit.Windows.Tests/AutoGameKit.Windows.Tests.csproj" />
+    <Project Path="tests/AutoGameKit.Agent.Tests/AutoGameKit.Agent.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/AutoGameKit.Qdrant.Launcher/AutoGameKit.Qdrant.Launcher.csproj" />
   </Folder>
   <Project Path="AutoGameKit.Android/AutoGameKit.Android.csproj" />
   <Project Path="AutoGameKit.Core/AutoGameKit.Core.csproj" />
@@ -13,4 +17,5 @@
   <Project Path="AutoGameKit.Vision/AutoGameKit.Vision.csproj" />
   <Project Path="AutoGameKit.Graph/AutoGameKit.Graph.csproj" />
   <Project Path="AutoGameKit.Windows/AutoGameKit.Windows.csproj" />
+  <Project Path="AutoGameKit.Qdrant.Hosting/AutoGameKit.Qdrant.Hosting.csproj" />
 </Solution>
