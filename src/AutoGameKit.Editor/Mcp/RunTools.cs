@@ -9,7 +9,7 @@ namespace AutoGameKit.Editor.Mcp;
 
 /// <summary>MCP tools for test runs (Plan 8.2 "Chạy thử"): same <see cref="RunController"/> as the Run button of the Editor.</summary>
 [McpServerToolType]
-public sealed class RunTools(RunController runs, McpRunPolicy policy)
+public sealed class RunTools(RunController runs, McpRunPolicy policy, EditorSession session)
 {
     [McpServerTool(Name = "list_devices", ReadOnly = true), Description("Android devices (adb) and Windows windows. start_run only accepts an allowed one (the device selected in the Editor, or one the user allowed in the settings).")]
     public async Task<string> ListDevices(CancellationToken cancellationToken)
@@ -24,14 +24,17 @@ public sealed class RunTools(RunController runs, McpRunPolicy policy)
         [Description("Module to run alone; empty = the whole project.")] string? module = null,
         CancellationToken cancellationToken = default)
     {
-        if (policy.Deny(deviceKey) is { } denied)
+        // Checked again by StartAsync under its lock: the settings or the Editor state can change while devices are listed.
+        string? Deny() => policy.Deny(deviceKey)
+            ?? (session.AgentEditsBlocked ? new EditorBusyException().Message : null);
+        if (Deny() is { } denied)
             throw new McpException(denied);
         IReadOnlyList<DeviceInfo> devices = await runs.ListDevicesAsync(cancellationToken);
         DeviceInfo device = devices.FirstOrDefault(x => x.Key == deviceKey)
             ?? throw new McpException($"Device '{deviceKey}' not found (see list_devices).");
         try
         {
-            await runs.StartAsync(device, string.IsNullOrWhiteSpace(module) ? null : module, cancellationToken);
+            await runs.StartAsync(device, string.IsNullOrWhiteSpace(module) ? null : module, cancellationToken, Deny);
         }
         catch (Exception ex) when (ex is InvalidOperationException or KeyNotFoundException)
         {

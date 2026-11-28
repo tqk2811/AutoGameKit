@@ -95,6 +95,74 @@ public sealed class McpRunToolsTests
         Assert.Contains(tools, x => x.Name == "get_project");
     }
 
+    [Fact]
+    public async Task StartRun_PolicyTurnedOffWhileListingDevices_IsRefused()
+    {
+        using EditorFixture fixture = new();
+        EditorSettings settings = new();
+        HookedDeviceProvider provider = new();
+        await using RunController runs = new(fixture.Session, () => settings, [provider]);
+        runs.SelectedDeviceKey = FakeDeviceProvider.Device.Key;
+        // Allowed when start_run checks first, turned off while it lists the devices.
+        provider.OnList = () => settings = new EditorSettings { McpRunEnabled = false };
+        await using McpServerHost host = new(fixture.Session, runs, () => settings);
+        await host.StartAsync("127.0.0.1", 0, null, TestContext.Current.CancellationToken);
+        await using McpClient client = await ConnectAsync(host.Endpoint!);
+
+        CallToolResult result = await StartRunAsync(client);
+
+        Assert.True(result.IsError);
+        Assert.Contains("turned off", Text(result));
+        Assert.False(runs.IsRunning);
+        Assert.Null(provider.Opened);
+    }
+
+    [Fact]
+    public async Task StartRun_WhileTheEditorIsBusy_IsRefused()
+    {
+        using EditorFixture fixture = new();
+        FakeDeviceProvider provider = new();
+        await using RunController runs = new(fixture.Session, () => new EditorSettings(), [provider]);
+        runs.SelectedDeviceKey = FakeDeviceProvider.Device.Key;
+        await using McpServerHost host = new(fixture.Session, runs, () => new EditorSettings());
+        await host.StartAsync("127.0.0.1", 0, null, TestContext.Current.CancellationToken);
+        await using McpClient client = await ConnectAsync(host.Endpoint!);
+
+        using (fixture.Session.BlockAgentEdits())
+        {
+            CallToolResult result = await StartRunAsync(client);
+
+            Assert.True(result.IsError);
+            Assert.Contains("busy", Text(result));
+            Assert.False(runs.IsRunning);
+            Assert.Null(provider.Opened);
+        }
+
+        Assert.False((await StartRunAsync(client)).IsError ?? false);
+        await runs.WaitAsync().WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>Fake device provider that runs a callback when the devices are listed.</summary>
+    private sealed class HookedDeviceProvider : AutoGameKit.Device.Interfaces.IDeviceProvider
+    {
+        private readonly FakeDeviceProvider _inner = new();
+
+        public Action? OnList { get; set; }
+
+        public FakeDevice? Opened => _inner.Opened;
+
+        public AutoGameKit.Device.Enums.DevicePlatform Platform => _inner.Platform;
+
+        public Task<IReadOnlyList<AutoGameKit.Device.Models.DeviceInfo>> ListAsync(CancellationToken cancellationToken = default)
+        {
+            OnList?.Invoke();
+            return _inner.ListAsync(cancellationToken);
+        }
+
+        public Task<AutoGameKit.Device.Interfaces.IDevice> OpenAsync(AutoGameKit.Device.Models.DeviceInfo info, CancellationToken cancellationToken = default)
+            => _inner.OpenAsync(info, cancellationToken);
+    }
+
     private static Task<CallToolResult> StartRunAsync(McpClient client)
         => client.CallToolAsync("start_run", new Dictionary<string, object?> { ["deviceKey"] = FakeDeviceProvider.Device.Key },
             cancellationToken: TestContext.Current.CancellationToken).AsTask();
