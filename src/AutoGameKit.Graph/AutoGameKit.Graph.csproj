@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<!--
+			Plain net10.0: the graph model, storage and validation do not touch screens or devices,
+			so the Editor, MCP server and Runtime can all share it without pulling Windows types.
+		-->
+		<RootNamespace>AutoGameKit.Graph</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="AutoGameKit.Graph.Tests" />
+	</ItemGroup>
+
+</Project>
