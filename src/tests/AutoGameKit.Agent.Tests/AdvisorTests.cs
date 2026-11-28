@@ -102,6 +102,27 @@ public sealed class ClaudeApiVisionAdvisorTests
         => new() { ApiKey = SecretKey, MaxRetries = 0, UseServerSideFallback = fallback, BaseAddress = new Uri("https://api.test.invalid/") };
 
     [Fact]
+    public async Task Dispose_LeavesTheCallersHttpClientUsable()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var http = new HttpClient(new CapturingHandler(HttpStatusCode.OK, MessageBody(AdvisorTestData.ResolvedJson)));
+        var advisor = new ClaudeApiVisionAdvisor(Options(), http);
+        Assert.Equal(VisionAdviceStatus.Resolved, (await advisor.AdviseAsync(AdvisorTestData.Request(), ct)).Status);
+
+        var owned = (Anthropic.AnthropicClient)typeof(ClaudeApiVisionAdvisor)
+            .GetField("_ownedClient", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(advisor)!;
+        HttpClient sdkHttp = owned.HttpClient;
+        Assert.NotSame(http, sdkHttp);
+
+        advisor.Dispose();
+
+        using HttpResponseMessage response = await http.GetAsync("https://api.test.invalid/ping", ct);
+        Assert.True(response.IsSuccessStatusCode);
+        // The SDK's own HttpClient (replaced by the caller's) is not leaked.
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => sdkHttp.GetAsync("https://api.test.invalid/ping", ct));
+    }
+
+    [Fact]
     public async Task Advise_SendsImageSchemaEffortFallback_ParsesAnswer()
     {
         var handler = new CapturingHandler(HttpStatusCode.OK, MessageBody(AdvisorTestData.ResolvedJson));

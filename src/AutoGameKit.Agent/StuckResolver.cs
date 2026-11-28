@@ -199,9 +199,9 @@ public sealed class StuckResolver
             await File.WriteAllBytesAsync(path, png.ToArray(), cancellationToken).ConfigureAwait(false);
             return relative.Replace('\\', '/');
         }
-        catch (IOException ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            // The pattern is still useful without its picture.
+            // The pattern is still useful without its picture (disk full, access denied, bad path...).
             _logger.LogWarning(ex, "Could not save situation image {Path}", path);
             return null;
         }

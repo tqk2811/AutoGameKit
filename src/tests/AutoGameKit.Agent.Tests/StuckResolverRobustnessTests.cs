@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using AutoGameKit.Agent.Enums;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
@@ -77,6 +79,37 @@ public sealed class StuckResolverRobustnessTests : IDisposable
         Assert.Equal(StuckResolutionKind.NewAdvice, result.Kind);
         Assert.Null(result.SituationId);
         Assert.Equal(_advisor.Answer.Actions, result.Actions);
+    }
+
+    [Fact]
+    public async Task ImageFolderAccessDenied_AdviceStillReturned()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string project = Path.Combine(Path.GetTempPath(), "agk-sr", Guid.NewGuid().ToString("N")[..8]);
+        var situations = new DirectoryInfo(Path.Combine(project, "situations"));
+        situations.Create();
+        var deny = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.CreateFiles, AccessControlType.Deny);
+        DirectorySecurity security = situations.GetAccessControl();
+        security.AddAccessRule(deny);
+        situations.SetAccessControl(security);
+        try
+        {
+            var resolver = new StuckResolver(_embedder, _store, new SlidingWindowAiQuota(10), _advisor,
+                new StuckResolverOptions { MinSimilarity = 0.9f, ProjectDirectory = project });
+
+            StuckResolverResult result = await resolver.ResolveAsync(Request(), ct);
+
+            Assert.Equal(StuckResolutionKind.NewAdvice, result.Kind);
+            Assert.Equal(_advisor.Answer.Actions, result.Actions);
+            Assert.NotNull(result.SituationId);
+            Assert.Null((await _store.Inner.GetAsync(result.SituationId!.Value, ct))!.ImageReference);
+        }
+        finally
+        {
+            security.RemoveAccessRule(deny);
+            situations.SetAccessControl(security);
+            Directory.Delete(project, recursive: true);
+        }
     }
 
     [Fact]

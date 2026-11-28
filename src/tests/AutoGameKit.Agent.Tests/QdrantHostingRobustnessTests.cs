@@ -258,6 +258,98 @@ public sealed class QdrantHostSharingTests
         }
     }
 
+    /// <summary>Health checks take longer than the 2 s probe timeout for the first <c>slowCalls</c> calls.</summary>
+    private sealed class SlowHealthHandler(int slowCalls) : DelegatingHandler(new HttpClientHandler())
+    {
+        private int _calls;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath.Contains("healthz") && Interlocked.Increment(ref _calls) <= slowCalls)
+                await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
+            return await base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task OwnerDispose_InstanceFileOfANewOwner_IsKept()
+    {
+        string install = await QdrantTestEnvironment.RequireInstallDirectoryAsync();
+        string project = QdrantTestEnvironment.NewProjectDirectory();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        var options = new QdrantHostOptions { InstallDirectory = install, ProjectDirectory = project };
+        try
+        {
+            var owner = new QdrantProcessHost(options, http);
+            await owner.StartAsync(ct);
+            string path = Path.Combine(options.DataDirectory, "instance.json");
+            // Another tool took over (it thought the owner dead) and wrote its own instance.json.
+            QdrantInstanceFile mine = JsonSerializer.Deserialize<QdrantInstanceFile>(File.ReadAllText(path))!;
+            string other = JsonSerializer.Serialize(mine with { ProcessId = mine.ProcessId + 4, StartTimeUtc = mine.StartTimeUtc.AddSeconds(30) });
+            File.WriteAllText(path, other);
+
+            await owner.DisposeAsync();
+
+            Assert.True(File.Exists(path));
+            Assert.Equal(other, File.ReadAllText(path));
+        }
+        finally
+        {
+            QdrantTestEnvironment.DeleteDirectory(project);
+        }
+    }
+
+    [Fact]
+    public async Task Reuse_HealthCheckSlowerThanProbe_WaitsInsteadOfLaunchingAnother()
+    {
+        string install = await QdrantTestEnvironment.RequireInstallDirectoryAsync();
+        string project = QdrantTestEnvironment.NewProjectDirectory();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        using var slowHttp = new HttpClient(new SlowHealthHandler(slowCalls: 2)) { Timeout = TimeSpan.FromMinutes(2) };
+        var options = new QdrantHostOptions { InstallDirectory = install, ProjectDirectory = project };
+        try
+        {
+            await using var owner = new QdrantProcessHost(options, http);
+            QdrantEndpoint endpoint = await owner.StartAsync(ct);
+            await using var reuser = new QdrantProcessHost(options, slowHttp);
+
+            Assert.Equal(endpoint, await reuser.StartAsync(ct));
+            Assert.False(reuser.IsOwner);
+            Assert.True(File.Exists(Path.Combine(options.DataDirectory, "instance.json")));
+        }
+        finally
+        {
+            QdrantTestEnvironment.DeleteDirectory(project);
+        }
+    }
+
+    [Fact]
+    public async Task Reuse_LiveInstanceNeverHealthy_ThrowsAndKeepsTheFile()
+    {
+        string install = await QdrantTestEnvironment.RequireInstallDirectoryAsync();
+        string project = QdrantTestEnvironment.NewProjectDirectory();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+        using var slowHttp = new HttpClient(new SlowHealthHandler(slowCalls: int.MaxValue)) { Timeout = TimeSpan.FromMinutes(2) };
+        var options = new QdrantHostOptions { InstallDirectory = install, ProjectDirectory = project, ReadyTimeout = TimeSpan.FromSeconds(5) };
+        try
+        {
+            await using var owner = new QdrantProcessHost(options, http);
+            await owner.StartAsync(ct);
+            await using var reuser = new QdrantProcessHost(options, slowHttp);
+
+            await Assert.ThrowsAsync<TimeoutException>(() => reuser.StartAsync(ct));
+            Assert.False(reuser.IsOwner);
+            Assert.True(File.Exists(Path.Combine(options.DataDirectory, "instance.json")));
+        }
+        finally
+        {
+            QdrantTestEnvironment.DeleteDirectory(project);
+        }
+    }
+
     [Fact]
     public async Task RestartOnTakenPorts_RetriesWithNewPorts_AndRaisesEndpointChanged()
     {

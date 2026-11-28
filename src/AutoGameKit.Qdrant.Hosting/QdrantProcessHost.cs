@@ -43,6 +43,8 @@ public sealed class QdrantProcessHost : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private Process? _process;
+    /// <summary>What this host wrote to instance.json for <see cref="_process"/>; only that content is deleted on stop.</summary>
+    private QdrantInstanceFile? _writtenInstance;
     private ChildProcessJob? _job;
     private QdrantEndpoint? _endpoint;
     private bool _disposed;
@@ -77,6 +79,7 @@ public sealed class QdrantProcessHost : IAsyncDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return _endpoint ?? await StartCoreAsync(preferred: null, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -97,6 +100,7 @@ public sealed class QdrantProcessHost : IAsyncDisposable
         QdrantEndpoint endpoint;
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             QdrantEndpoint? current = _endpoint;
             if (current is null)
                 return await StartCoreAsync(preferred: null, cancellationToken).ConfigureAwait(false);
@@ -106,7 +110,7 @@ public sealed class QdrantProcessHost : IAsyncDisposable
                 return current;
 
             _logger.LogWarning("Qdrant of {Project} on HTTP {Port} stopped answering; starting it again", _options.ProjectDirectory, current.HttpPort);
-            StopOwnedProcess();
+            await StopOwnedProcessAsync(lockHeld: false).ConfigureAwait(false);
             _endpoint = null;
             endpoint = await StartCoreAsync(preferred: current, cancellationToken).ConfigureAwait(false);
             if (endpoint.HttpPort != current.HttpPort || endpoint.GrpcPort != current.GrpcPort)
@@ -139,13 +143,21 @@ public sealed class QdrantProcessHost : IAsyncDisposable
     }
 
     /// <summary>Stops the process only when this host started it.</summary>
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         if (_disposed)
-            return ValueTask.CompletedTask;
+            return;
         _disposed = true;
-        StopOwnedProcess();
-        return ValueTask.CompletedTask;
+        // Waits for a start in progress, so the process it launches is not left behind.
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopOwnedProcessAsync(lockHeld: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>Caller holds <see cref="_gate"/>.</summary>
@@ -195,7 +207,7 @@ public sealed class QdrantProcessHost : IAsyncDisposable
         }
         catch
         {
-            StopOwnedProcess();
+            await StopOwnedProcessAsync(lockHeld: true).ConfigureAwait(false);
             _endpoint = null;
             throw;
         }
@@ -222,7 +234,7 @@ public sealed class QdrantProcessHost : IAsyncDisposable
             }
             catch
             {
-                StopOwnedProcess();
+                await StopOwnedProcessAsync(lockHeld: true).ConfigureAwait(false);
                 throw;
             }
 
@@ -230,7 +242,7 @@ public sealed class QdrantProcessHost : IAsyncDisposable
                 return endpoint;
 
             int exitCode = _process!.ExitCode;
-            StopOwnedProcess();
+            await StopOwnedProcessAsync(lockHeld: true).ConfigureAwait(false);
             string reason = $"qdrant.exe exited with code {exitCode}: port {endpoint.HttpPort}/{endpoint.GrpcPort} taken, or {_options.StoragePath} is locked by another Qdrant.";
             if (fixedPorts || attempt >= MaxStartAttempts)
                 throw new InvalidOperationException(reason + (fixedPorts ? string.Empty : $" Gave up after {attempt} attempts."));
@@ -274,9 +286,23 @@ public sealed class QdrantProcessHost : IAsyncDisposable
 
         if (instance is not null && IsInstanceProcessAlive(instance))
         {
+            // The qdrant that wrote the file is alive: a slow health check (busy disk, big storage loading) is no
+            // reason to start a second one on the same storage, so wait for it like for a fresh start.
             var endpoint = new QdrantEndpoint { Host = "127.0.0.1", HttpPort = instance.HttpPort, GrpcPort = instance.GrpcPort };
-            if (await IsHealthyAsync(endpoint, cancellationToken).ConfigureAwait(false))
-                return endpoint;
+            var stopwatch = Stopwatch.StartNew();
+            while (true)
+            {
+                if (await IsHealthyAsync(endpoint, cancellationToken).ConfigureAwait(false))
+                    return endpoint;
+                if (!IsInstanceProcessAlive(instance))
+                    break;
+                if (stopwatch.Elapsed >= _options.ReadyTimeout)
+                {
+                    throw new TimeoutException(
+                        $"Qdrant PID {instance.ProcessId} already serves {_options.ProjectDirectory} (HTTP {instance.HttpPort}) but did not answer its health check within {_options.ReadyTimeout.TotalSeconds:0} s; not starting a second one on the same storage.");
+                }
+                await Task.Delay(ProbeInterval, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         // Stale file from a crash (or a recycled PID): the process and its storage lock are gone.
@@ -398,9 +424,63 @@ public sealed class QdrantProcessHost : IAsyncDisposable
         string temp = InstanceFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(instance));
         File.Move(temp, InstanceFilePath, overwrite: true);
+        _writtenInstance = instance;
     }
 
-    private void StopOwnedProcess()
+    /// <summary>
+    /// Kills the process this host started, then removes instance.json under host.lock, and only when it still
+    /// describes that process: another tool may have become the owner meanwhile and written its own.
+    /// Caller holds <see cref="_gate"/>; <paramref name="lockHeld"/> = it also holds host.lock.
+    /// </summary>
+    private async Task StopOwnedProcessAsync(bool lockHeld)
+    {
+        QdrantInstanceFile? written = _writtenInstance;
+        _writtenInstance = null;
+        KillOwnedProcess();
+        if (written is null)
+            return;
+
+        if (lockHeld)
+        {
+            DeleteInstanceFileIfWritten(written);
+            return;
+        }
+
+        try
+        {
+            using ProjectFileLock projectLock = await ProjectFileLock.AcquireAsync(
+                Path.Combine(_options.DataDirectory, LockFileName), _options.StartLockTimeout, CancellationToken.None).ConfigureAwait(false);
+            DeleteInstanceFileIfWritten(written);
+        }
+        catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
+        {
+            // A stale file is harmless: readers check PID, start time and exe path.
+            _logger.LogWarning(ex, "Could not remove {Path} after stopping Qdrant", InstanceFilePath);
+        }
+    }
+
+    /// <summary>Caller holds host.lock.</summary>
+    private void DeleteInstanceFileIfWritten(QdrantInstanceFile written)
+    {
+        QdrantInstanceFile? current;
+        try
+        {
+            current = JsonSerializer.Deserialize<QdrantInstanceFile>(File.ReadAllText(InstanceFilePath));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return;
+        }
+
+        if (current is not null
+            && current.ProcessId == written.ProcessId
+            && (current.StartTimeUtc - written.StartTimeUtc).Duration() <= StartTimeTolerance)
+        {
+            TryDelete(InstanceFilePath);
+        }
+    }
+
+    private void KillOwnedProcess()
     {
         if (_process is null)
             return;
@@ -423,7 +503,6 @@ public sealed class QdrantProcessHost : IAsyncDisposable
             _process = null;
             _job?.Dispose();
             _job = null;
-            TryDelete(InstanceFilePath);
         }
     }
 

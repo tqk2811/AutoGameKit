@@ -26,6 +26,12 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor, IDisposable
     private static readonly IReadOnlyDictionary<string, JsonElement> Schema = ReadSchema();
 
     private readonly IAnthropicClient _client;
+
+    /// <summary>
+    /// The client built here, holding the SDK's own HttpClient. Disposing a client disposes the HttpClient in its
+    /// options, so only this one is disposed: <see cref="_client"/> may carry the caller's HttpClient.
+    /// </summary>
+    private readonly AnthropicClient _ownedClient;
     private readonly ClaudeApiOptions _options;
     private readonly ILogger _logger;
     private readonly AgentActionSanitizer _sanitizer;
@@ -47,7 +53,7 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor, IDisposable
         _logger = (ILogger?)logger ?? NullLogger.Instance;
         _sanitizer = sanitizer ?? AgentActionSanitizer.Default;
 
-        _client = new AnthropicClient
+        _client = _ownedClient = new AnthropicClient
         {
             ApiKey = options.ApiKey,
             Timeout = options.Timeout,
@@ -135,7 +141,7 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor, IDisposable
         return AdviceResponseParser.Parse(Name, text.ToString(), request, _sanitizer);
     }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose() => _ownedClient.Dispose();
 
     private static IReadOnlyDictionary<string, JsonElement> ReadSchema()
     {
