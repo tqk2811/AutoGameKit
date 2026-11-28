@@ -31,6 +31,9 @@ public sealed record StuckContext
 
     public required string NodeType { get; init; }
 
+    /// <summary>Node ids of the stuck graph (module or project graph): the targets a <see cref="StuckResolution.JumpTo"/> with a null module may name.</summary>
+    public IReadOnlyList<string> AvailableNodes { get; init; } = [];
+
     /// <summary>Branch returned by the node when the reason is an unconnected branch.</summary>
     public string? Branch { get; init; }
 

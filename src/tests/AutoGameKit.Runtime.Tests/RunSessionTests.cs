@@ -114,6 +114,7 @@ public class RunSessionTests
         Assert.Equal("wait", context.NodeId);
         Assert.Equal("timeout", context.Branch);
         Assert.Equal(["Main"], context.CallStack);
+        Assert.Contains("wait", context.AvailableNodes);
         Assert.True(handler.HadFrame);
         Assert.NotEmpty(context.RecentSteps);
         Assert.Single(handled);

@@ -611,6 +611,7 @@ public sealed class RunSession
             Module = Top.Graph.Module,
             NodeId = node.Id,
             NodeType = node.Node.Type,
+            AvailableNodes = Top.Graph.Nodes.Keys.ToList(),
             Branch = branch,
             CallStack = _stack.Skip(1).Select(x => x.Graph.Module!).ToList(),
             Frame = frame,

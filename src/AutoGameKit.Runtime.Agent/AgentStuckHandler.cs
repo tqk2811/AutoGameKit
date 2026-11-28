@@ -1,0 +1,156 @@
+using System.Drawing.Imaging;
+using AutoGameKit.Agent;
+using AutoGameKit.Agent.Actions;
+using AutoGameKit.Agent.Interfaces;
+using AutoGameKit.Agent.Models;
+using AutoGameKit.Runtime.Interfaces;
+using AutoGameKit.Runtime.Models;
+using AutoGameKit.Vision;
+using AutoGameKit.Vision.Embedding.Interfaces;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using AgentKind = AutoGameKit.Agent.Enums.StuckResolutionKind;
+
+namespace AutoGameKit.Runtime.Agent;
+
+/// <summary>
+/// <see cref="IStuckHandler"/> backed by the Agent (Plan section 4): situation store first, then the vision advisor.
+/// <list type="bullet">
+/// <item>Each call builds its own <see cref="StuckResolver"/> whose AI quota is the call's <see cref="StuckContext.AiBudget"/>:
+/// a replayed stored pattern takes nothing, an AI call takes one unit.</item>
+/// <item>The unit is refunded when the advisor failed (<see cref="AgentKind.AdvisorFailed"/>), threw, or was cancelled.
+/// A "gave up" answer or new advice was a real model call and stays counted.</item>
+/// <item>Jumps are checked against <see cref="StuckContext.AvailableNodes"/> (sanitizer, then converter); they stay in the stuck graph.</item>
+/// <item>No frame, no usable action, or any failure: <see cref="StuckResolution.Unresolved"/>. Cancellation propagates.</item>
+/// </list>
+/// Thread-safe as long as the embedder, store and advisor are.
+/// </summary>
+public sealed class AgentStuckHandler : IStuckHandler
+{
+    /// <summary>Prefix of <see cref="StuckResolution.Note"/>; the situation id follows as <c>situation=&lt;guid&gt;</c>.</summary>
+    public const string NotePrefix = "agent";
+
+    private readonly IImageEmbedder _embedder;
+    private readonly ISituationStore _store;
+    private readonly IVisionAdvisor? _advisor;
+    private readonly StuckResolverOptions _options;
+    private readonly AgentActionSanitizer _sanitizer;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly ILogger _logger;
+    private readonly TimeProvider _timeProvider;
+
+    /// <param name="advisor">Null = situation store only (no AI tier).</param>
+    public AgentStuckHandler(
+        IImageEmbedder embedder,
+        ISituationStore store,
+        IVisionAdvisor? advisor,
+        StuckResolverOptions? options = null,
+        AgentActionSanitizer? sanitizer = null,
+        ILoggerFactory? loggerFactory = null,
+        TimeProvider? timeProvider = null)
+    {
+        _embedder = embedder ?? throw new ArgumentNullException(nameof(embedder));
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        _advisor = advisor;
+        _options = options ?? new StuckResolverOptions();
+        _sanitizer = sanitizer ?? AgentActionSanitizer.Default;
+        _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
+        _logger = _loggerFactory.CreateLogger<AgentStuckHandler>();
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    /// <summary>Raises or lowers the score of a replayed pattern (id from <see cref="TryGetSituationId"/>).</summary>
+    public Task<SituationRecord?> ReportOutcomeAsync(Guid situationId, bool succeeded, CancellationToken cancellationToken = default)
+        => _store.RecordOutcomeAsync(situationId, succeeded, cancellationToken);
+
+    /// <summary>Situation id of a resolution made by this handler, read back from its note.</summary>
+    public static bool TryGetSituationId(StuckResolution? resolution, out Guid situationId)
+    {
+        situationId = Guid.Empty;
+        const string key = " situation=";
+        string? note = resolution?.Note;
+        if (note is null || !note.StartsWith(NotePrefix + ":", StringComparison.Ordinal))
+            return false;
+        int start = note.IndexOf(key, StringComparison.Ordinal);
+        return start >= 0 && Guid.TryParse(note.AsSpan(start + key.Length, Math.Min(36, note.Length - start - key.Length)), out situationId);
+    }
+
+    public async Task<StuckResolution> HandleAsync(StuckContext context, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (context.Frame is null)
+            return StuckResolution.Unresolved("Agent: no stuck screen to look at.");
+
+        RuntimeBudgetQuota quota = new(context.AiBudget);
+        StuckResolver resolver = new(_embedder, _store, quota, _advisor, _options, _loggerFactory.CreateLogger<StuckResolver>(), _timeProvider, _sanitizer);
+        StuckResolverResult result;
+        try
+        {
+            result = await ResolveAsync(resolver, context, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            quota.Refund();
+            throw;
+        }
+        catch (Exception ex)
+        {
+            quota.Refund();
+            _logger.LogError(ex, "Agent failed to resolve the stuck of {Device} at {Module}/{Node}.", context.DeviceKey, context.Module ?? "<project>", context.NodeId);
+            return StuckResolution.Unresolved("Agent error: " + ex.Message);
+        }
+
+        if (result.Kind == AgentKind.AdvisorFailed)
+            quota.Refund();
+        if (!result.HasActions)
+            return StuckResolution.Unresolved($"{NotePrefix}: {result.Kind} {result.Explanation}".TrimEnd());
+
+        string note = $"{NotePrefix}:{result.Source} {result.Kind}"
+            + (result.SituationId is Guid id ? $" situation={id}" : "")
+            + (result.Explanation is null ? "" : " - " + result.Explanation);
+        StuckResolution? resolution = AgentActionConverter.ToResolution(result.Actions, context.AvailableNodes, note, _logger);
+        if (resolution is null)
+        {
+            _logger.LogWarning("Agent answer for {Device} has no action Runtime can replay.", context.DeviceKey);
+            return StuckResolution.Unresolved($"{NotePrefix}: no replayable action.");
+        }
+        return resolution;
+    }
+
+    private Task<StuckResolverResult> ResolveAsync(StuckResolver resolver, StuckContext context, CancellationToken cancellationToken)
+    {
+        var frame = context.Frame!;
+        byte[] png;
+        using (MemoryStream stream = new())
+        {
+            frame.Image.Save(stream, ImageFormat.Png);
+            png = stream.ToArray();
+        }
+        return ResolveWithImageAsync(resolver, context, new SearchImage(frame), png, cancellationToken);
+    }
+
+    private static async Task<StuckResolverResult> ResolveWithImageAsync(StuckResolver resolver, StuckContext context, SearchImage image,
+        byte[] png, CancellationToken cancellationToken)
+    {
+        using (image)
+        {
+            return await resolver.ResolveAsync(new StuckResolverRequest
+            {
+                Image = image,
+                ImagePng = png,
+                DeviceId = context.DeviceKey,
+                Context = new SituationContext
+                {
+                    ProjectId = context.ProjectName,
+                    ModuleId = context.Module,
+                    NodeId = context.NodeId,
+                    ScreenWidth = context.Frame!.Size.Width,
+                    ScreenHeight = context.Frame.Size.Height,
+                },
+                Goal = $"Stuck ({context.Reason}) at {context.Module ?? "<project>"}/{context.NodeId} ({context.NodeType}): {context.Message}",
+                RecentHistory = context.RecentSteps.Select(x => x.ToString()).ToList(),
+                AvailableNodes = context.AvailableNodes,
+            }, cancellationToken).ConfigureAwait(false);
+        }
+    }
+}
