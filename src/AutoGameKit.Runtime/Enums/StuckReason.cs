@@ -5,10 +5,13 @@ public enum StuckReason
     /// <summary>The command returned a branch that has no edge (typically <c>timeout</c> or <c>stuck</c>).</summary>
     UnconnectedBranch,
 
-    /// <summary>The same node ran too many times in a row on the same screen.</summary>
+    /// <summary>
+    /// A node, or a cycle of nodes, ran too many times in a row on the same screen without progress
+    /// (<see cref="RunOptions.MaxCycleRepeats"/>; pure computation nodes are not counted).
+    /// </summary>
     RepeatedState,
 
-    /// <summary>No new node or screen for longer than the configured time.</summary>
+    /// <summary>No progress (module return, reported progress, new screen) for longer than <see cref="RunOptions.NoProgressTimeout"/>, deliberate waits excluded.</summary>
     NoProgress,
 
     /// <summary>The command threw and has no connected <c>failure</c> branch.</summary>

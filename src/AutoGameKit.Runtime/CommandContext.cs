@@ -84,7 +84,13 @@ public sealed class CommandContext
     /// <summary>Forgets the cached screen; call after acting on the device so later commands see the new screen.</summary>
     public void InvalidateScreen() => _screen.Invalidate();
 
-    /// <summary>Tells the endless-loop detection that this run is progress even if the screen did not change.</summary>
+    /// <summary>
+    /// Tells the stuck detection that this run moved the script forward, even if the screen did not change: the node
+    /// cycle counting, the no-progress timer and the stuck attempts of every node start afresh (same as a module return).
+    /// Call it only for REAL progress, e.g. a counted loop advancing to its next iteration (<c>control.loop</c>) or a
+    /// command that reached a new state of the game; calling it on every run of a command that may loop forever hides
+    /// that loop from the stuck detection.
+    /// </summary>
     public void ReportProgress() => _session.ReportProgress();
 
     /// <summary>State kept per node while its graph is running (reset when the module is called again).</summary>
@@ -92,7 +98,24 @@ public sealed class CommandContext
 
     public void SetNodeState(object? value) => _nodeState[Node.Id] = value;
 
-    public Task DelayAsync(TimeSpan delay) => delay <= TimeSpan.Zero ? Task.CompletedTask : Task.Delay(delay, Time, CancellationToken);
+    /// <summary>
+    /// Waits on purpose (<c>control.wait</c>, the polling of the wait commands). The time waited does not count as
+    /// time without progress for the stuck detection; use it rather than <see cref="Task.Delay(TimeSpan, TimeProvider, CancellationToken)"/>.
+    /// </summary>
+    public async Task DelayAsync(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero)
+            return;
+        long start = Time.GetTimestamp();
+        try
+        {
+            await Task.Delay(delay, Time, CancellationToken);
+        }
+        finally
+        {
+            _session.ExcludeWait(Time.GetElapsedTime(start));
+        }
+    }
 
     /// <summary>
     /// Maps a point picked on the project's design resolution (project setting <c>resolution</c>,

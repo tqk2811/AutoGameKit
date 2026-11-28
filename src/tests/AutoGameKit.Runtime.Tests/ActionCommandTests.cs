@@ -140,7 +140,7 @@ public class ActionCommandTests
             Edge("in", "next", "look"), Edge("look", "next", "tap"), Edge("tap", "next", "count"), Edge("count", "next", "more"),
             Edge("more", "true", "look"), Edge("more", "false", "ok"));
         ProjectModel project = WithMain(TapLoop()) with { Variables = [new VariableDefinition { Name = "n", Type = VariableType.Integer, Default = JsonSerializer.SerializeToElement(0) }] };
-        RunOptions options = new() { MaxRepeatsOnSameScreen = 3 };
+        RunOptions options = new() { MaxCycleRepeats = 3 };
 
         FakeDevice changing = new();
         int taps = 0;

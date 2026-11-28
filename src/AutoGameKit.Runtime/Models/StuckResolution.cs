@@ -12,18 +12,16 @@ public sealed record StuckResolution
     [JsonConverter(typeof(JsonStringEnumConverter<StuckResolutionKind>))]
     public required StuckResolutionKind Kind { get; init; }
 
-    /// <summary>Device actions run first (ignored for <see cref="StuckResolutionKind.Unresolved"/> and <see cref="StuckResolutionKind.Stop"/>).</summary>
+    /// <summary>Device actions run first, points normalized 0..1 (see <see cref="ReplayAction"/>; ignored for <see cref="StuckResolutionKind.Unresolved"/> and <see cref="StuckResolutionKind.Stop"/>).</summary>
     public IReadOnlyList<ReplayAction> Actions { get; init; } = [];
 
-    /// <summary>Screen width the action points were taken on; null means the current screen (no rescaling).</summary>
-    public int? ScreenWidth { get; init; }
-
-    /// <summary>Screen height the action points were taken on; null means the current screen.</summary>
-    public int? ScreenHeight { get; init; }
-
     /// <summary>
-    /// <see cref="StuckResolutionKind.JumpTo"/>: module to enter; null stays in the current graph.
-    /// Entering a module calls it from the stuck node: its result comes back on that node's branches.
+    /// <see cref="StuckResolutionKind.JumpTo"/>: module to switch to; null jumps to <see cref="NodeId"/> in the current graph.
+    /// <para>
+    /// Switching REPLACES the stuck module (tail call): its frame is dropped and the target module runs in its place,
+    /// called by the same node that called the stuck module, so the target's result comes back on that caller's
+    /// branches. Not allowed in the project graph (no module to replace): the stuck is then unresolved.
+    /// </para>
     /// </summary>
     public string? Module { get; init; }
 

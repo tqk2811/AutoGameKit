@@ -60,8 +60,13 @@ public sealed class FakeDevice : IAndroidDevice
         return Task.FromResult(new Frame(bitmap, Info.Key));
     }
 
+    /// <summary>Taps fail (the device stays alive), e.g. to test a failing replay.</summary>
+    public bool FailTaps { get; set; }
+
     public Task TapAsync(Point point, CancellationToken cancellationToken = default)
     {
+        if (FailTaps && !_killed)
+            throw new InvalidOperationException("Tap rejected.");
         Record($"tap {point.X},{point.Y}");
         OnTap?.Invoke(point);
         return Task.CompletedTask;

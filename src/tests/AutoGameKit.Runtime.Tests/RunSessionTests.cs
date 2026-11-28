@@ -156,9 +156,8 @@ public class RunSessionTests
             {
                 Kind = StuckResolutionKind.JumpTo,
                 NodeId = "check",
-                Actions = [ReplayAction.Tap(new Point(10, 20)), ReplayAction.Back()],
-                ScreenWidth = 100,
-                ScreenHeight = 50,
+                // Normalized 0..1: (0.1, 0.4) on a 200x100 screen is (20, 40).
+                Actions = [ReplayAction.Tap(0.1, 0.4), ReplayAction.Back()],
             };
         });
         session = CreateSession(project, device, new RuntimeServices { StuckHandler = handler });
@@ -222,7 +221,7 @@ public class RunSessionTests
         RunSession session = CreateSession(WithMain(Flow(
             [Node("in", "flow.entry"), Node("a", "test.branch", ("capture", true)), Node("b", "test.branch")],
             Edge("in", "next", "a"), Edge("a", "next", "b"), Edge("b", "next", "a"))),
-            services: new RuntimeServices { StuckHandler = handler }, options: new RunOptions { MaxRepeatsOnSameScreen = 5 });
+            services: new RuntimeServices { StuckHandler = handler }, options: new RunOptions { MaxCycleRepeats = 5 });
 
         RunResult result = await session.RunAsync(Token);
 

@@ -34,7 +34,10 @@ namespace AutoGameKit.Runtime;
 /// <para>
 /// Stuck (unconnected branch, endless loop, no progress, command error without <c>failure</c> edge):
 /// the <see cref="IStuckHandler"/> is asked; an unresolved stuck leaves modules until a calling node has
-/// a connected <c>stuck</c> branch, else the session ends <see cref="SessionState.Stuck"/>.
+/// a connected <c>stuck</c> branch, else the session ends <see cref="SessionState.Stuck"/>. The handler is asked
+/// at most <see cref="RunOptions.MaxStuckAttemptsPerNode"/> times per node between two real progress events, at most
+/// <see cref="RunOptions.MaxStuckHandlerCalls"/> times per window (one more stuck ends the session), and each call is
+/// bounded by <see cref="RunOptions.StuckHandlerTimeout"/>. A replay that fails on a live device counts as unresolved.
 /// </para>
 /// <para>Events are raised on the session's own thread; handlers must be quick and must marshal to the UI themselves.</para>
 /// <para>The device is not owned: the session never disposes it.</para>
@@ -52,8 +55,11 @@ public sealed class RunSession
     private SessionState _state = SessionState.Pending;
     private int _started;
     private long _sequence;
-    private string? _stuckKey;
-    private int _stuckAttempts;
+    // Stuck handler calls per node key since the last real progress (session thread only).
+    private readonly Dictionary<string, int> _stuckAttempts = new(StringComparer.Ordinal);
+    // When the stuck handler was called, for the per-window cap (session thread only).
+    private readonly Queue<DateTimeOffset> _handlerCalls = new();
+    private readonly StuckDetectionSettings _detection;
     private (string? Module, string NodeId)? _current;
 
     public RunSession(CompiledProject project, IDevice device, ExecutorRegistry executors,
@@ -73,7 +79,8 @@ public sealed class RunSession
         AiBudget = Services.AiLimiter.GetBudget(device.Info.Key);
         DesignResolution = ReadResolution(project.Project);
         _logger = Services.LoggerFactory.CreateLogger($"AutoGameKit.Runtime.Session[{device.Info.Key}]");
-        _progress = new ProgressMonitor(Services.TimeProvider);
+        _progress = new ProgressMonitor(Services.TimeProvider, Options.MaxCycleLength, Options.SameScreenMaxBits);
+        _detection = StuckDetectionSettings.Read(project.Project, Options);
     }
 
     public string Id { get; }
@@ -216,7 +223,14 @@ public sealed class RunSession
         return result;
     }
 
-    internal void ReportProgress() => _progress.MarkProgress();
+    // Real progress (module return, CommandContext.ReportProgress): stuck detection and stuck attempts start afresh.
+    internal void ReportProgress()
+    {
+        _progress.MarkProgress();
+        _stuckAttempts.Clear();
+    }
+
+    internal void ExcludeWait(TimeSpan waited) => _progress.ExcludeWait(waited);
 
     private RunResult Finish(SessionState state, string? value, string? message, Exception? error) => new()
     {
@@ -307,9 +321,7 @@ public sealed class RunSession
         History.Add(record);
         Raise(StepCompleted, new StepEventArgs(this, module, node.Id, node.Node.Type, record));
 
-        string key = (module ?? "") + "/" + node.Id;
-        if (_stuckKey is not null && _stuckKey != key && failure is null)
-            _stuckKey = null;
+        string key = NodeKey(module, node.Id);
 
         if (failure is StuckReason reason)
         {
@@ -326,28 +338,50 @@ public sealed class RunSession
                 return Transition.End(SessionState.Completed, branch, null);
             string caller = frame.CallerNodeId!;
             _stack.RemoveAt(_stack.Count - 1);
-            _progress.MarkProgress();
+            ReportProgress();
             return Transition.Follow(caller, branch!);
         }
 
         if (node.Node.Type == CallModuleCommand.Id)
-            return await EnterModuleAsync(screen, node, node.CalledModule, null, token);
+            return await EnterModuleAsync(screen, node, node.CalledModule, token);
 
-        int runs = _progress.Observe(key, screen.LastHash);
-        if (Options.MaxRepeatsOnSameScreen > 0 && runs > Options.MaxRepeatsOnSameScreen)
+        StuckDetectionSettings.Limits limits = _detection.For(module, node.Id);
+        _progress.ObserveScreen(screen.LastHash);
+        if (IsCycleNode(node))
         {
-            _progress.MarkProgress();
-            return await HandleStuckAsync(screen, StuckReason.RepeatedState, node, branch,
-                $"'{node.Id}' ran {runs} times without the screen changing.", token);
+            if (limits.MaxCycleRepeats <= 0)
+            {
+                _progress.ResetCycle();
+            }
+            else
+            {
+                (int repeats, int length) = _progress.Count(key);
+                if (repeats >= Math.Max(2, limits.MaxCycleRepeats))
+                {
+                    _progress.Restart();
+                    return await HandleStuckAsync(screen, StuckReason.RepeatedState, node, branch,
+                        length == 1
+                            ? $"'{node.Id}' ran {repeats} times in a row on the same screen."
+                            : $"A cycle of {length} nodes ending at '{node.Id}' ran {repeats} times in a row on the same screen.", token);
+                }
+            }
         }
-        if (Options.NoProgressTimeout is TimeSpan limit && _progress.SinceProgress > limit)
+        if (limits.NoProgressTimeout is TimeSpan limit && _progress.SinceProgress > limit)
         {
-            _progress.MarkProgress();
+            _progress.Restart();
             return await HandleStuckAsync(screen, StuckReason.NoProgress, node, branch,
                 $"No progress for {limit.TotalSeconds:0} s.", token);
         }
         return Transition.Follow(node.Id, branch!);
     }
+
+    private static string NodeKey(string? module, string nodeId) => (module ?? "") + "/" + nodeId;
+
+    // Pure computation does not act on the device: it is never what an endless loop is stuck on.
+    private static bool IsCycleNode(CompiledNode node)
+        => node.Definition.Group != CommandGroups.Data
+            && node.Node.Type is not (Commands.Control.IfCommand.Id or Commands.Control.LoopCommand.Id)
+            && !ExecutorRegistry.EngineCommands.Contains(node.Node.Type);
 
     private async Task<string> ExecuteAsync(ScreenCache screen, CallFrame frame, CompiledNode node, CancellationToken token)
     {
@@ -385,19 +419,23 @@ public sealed class RunSession
     }
 
     // Calls a module from `caller`: its result comes back as a branch of `caller`.
-    private async Task<Transition> EnterModuleAsync(ScreenCache screen, CompiledNode caller, CompiledGraph? module, string? startNode,
-        CancellationToken token)
+    private async Task<Transition> EnterModuleAsync(ScreenCache screen, CompiledNode caller, CompiledGraph? module, CancellationToken token)
     {
         if (module is null)
             return await HandleStuckAsync(screen, StuckReason.InvalidFlow, caller, null, $"'{caller.Id}' calls a module that does not exist.", token);
         if (_stack.Count > Options.MaxCallDepth)
             return await HandleStuckAsync(screen, StuckReason.InvalidFlow, caller, null, $"Module calls nest deeper than {Options.MaxCallDepth}.", token);
-        string? start = startNode ?? module.EntryNodeId;
+        string? start = module.EntryNodeId;
         if (start is null || !module.Nodes.ContainsKey(start))
             return await HandleStuckAsync(screen, StuckReason.InvalidFlow, caller, null, $"Module '{module.Module}' has no node '{start ?? "<entry>"}'.", token);
-        IEnumerable<VariableDefinition> locals = Project.Project.Modules.TryGetValue(module.Module!, out ModuleModel? model) ? model.Variables : [];
-        _stack.Add(new CallFrame(module, new VariableScope(Variables, locals), caller.Id));
+        PushModule(module, caller.Id);
         return Transition.Goto(start);
+    }
+
+    private void PushModule(CompiledGraph module, string callerNodeId)
+    {
+        IEnumerable<VariableDefinition> locals = Project.Project.Modules.TryGetValue(module.Module!, out ModuleModel? model) ? model.Variables : [];
+        _stack.Add(new CallFrame(module, new VariableScope(Variables, locals), callerNodeId));
     }
 
     private async Task<Transition> FollowAsync(ScreenCache screen, string fromNodeId, string branch, CancellationToken token)
@@ -429,31 +467,36 @@ public sealed class RunSession
         CancellationToken token)
     {
         CallFrame frame = Top;
-        string key = (frame.Graph.Module ?? "") + "/" + node.Id;
-        _stuckAttempts = _stuckKey == key ? _stuckAttempts + 1 : 0;
-        _stuckKey = key;
+        string key = NodeKey(frame.Graph.Module, node.Id);
+        int attempt = _stuckAttempts.GetValueOrDefault(key);
+        _stuckAttempts[key] = attempt + 1;
 
         StuckResolution resolution;
-        StuckContext context = await CreateStuckContextAsync(screen, reason, node, branch, message, token);
+        bool capReached = false;
+        StuckContext context = await CreateStuckContextAsync(screen, reason, node, branch, message, attempt, token);
         try
         {
-            if (_stuckAttempts >= Options.MaxStuckAttemptsPerNode)
+            if (attempt >= Options.MaxStuckAttemptsPerNode)
             {
-                resolution = StuckResolution.Unresolved($"Gave up after {_stuckAttempts} attempts.");
+                resolution = StuckResolution.Unresolved($"Gave up after {attempt} attempts.");
+            }
+            else if (!TryTakeHandlerCall())
+            {
+                capReached = true;
+                resolution = StuckResolution.Unresolved(
+                    $"The stuck handler was already called {Options.MaxStuckHandlerCalls} times in {Options.StuckHandlerCallWindow.TotalMinutes:0} min.");
             }
             else
             {
                 SetState(SessionState.HandlingStuck);
                 try
                 {
-                    resolution = await Services.StuckHandler.HandleAsync(context, token) ?? StuckResolution.Unresolved();
+                    resolution = await CallStuckHandlerAsync(context, token);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+                finally
                 {
-                    _logger.LogError(ex, "The stuck handler failed.");
-                    resolution = StuckResolution.Unresolved($"Stuck handler failed: {ex.Message}");
+                    SetState(SessionState.Running);
                 }
-                SetState(SessionState.Running);
             }
         }
         finally
@@ -475,12 +518,62 @@ public sealed class RunSession
             ScreenHash = screen.LastHash,
         });
         Raise(StuckHandled, new StuckEventArgs(this, reported, resolution));
-        _progress.MarkProgress();
+        _progress.Restart();
+        if (capReached)
+            return Transition.End(SessionState.Stuck, null, $"{message} {resolution.Note}");
         return await ApplyAsync(screen, resolution, node, message, token);
     }
 
+    // Sliding-window cap on stuck handler calls: false when the window is full.
+    private bool TryTakeHandlerCall()
+    {
+        if (Options.MaxStuckHandlerCalls <= 0)
+            return true;
+        DateTimeOffset now = Services.TimeProvider.GetUtcNow();
+        while (_handlerCalls.Count > 0 && _handlerCalls.Peek() <= now - Options.StuckHandlerCallWindow)
+            _handlerCalls.Dequeue();
+        if (_handlerCalls.Count >= Options.MaxStuckHandlerCalls)
+            return false;
+        _handlerCalls.Enqueue(now);
+        return true;
+    }
+
+    // Never throws but for the session's own cancellation: a failing, hanging or late handler is unresolved.
+    private async Task<StuckResolution> CallStuckHandlerAsync(StuckContext context, CancellationToken token)
+    {
+        TimeSpan? limit = Options.StuckHandlerTimeout;
+        using CancellationTokenSource? timeout = limit is TimeSpan t ? new CancellationTokenSource(t, Services.TimeProvider) : null;
+        using CancellationTokenSource? linked = timeout is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
+        Task<StuckResolution>? call = null;
+        try
+        {
+            call = Services.StuckHandler.HandleAsync(context, linked?.Token ?? token);
+            // WaitAsync also covers a handler that ignores its token.
+            StuckResolution? resolution = limit is TimeSpan wait
+                ? await call.WaitAsync(wait, Services.TimeProvider, token)
+                : await call;
+            return resolution ?? StuckResolution.Unresolved();
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested
+            && (ex is TimeoutException || (ex is OperationCanceledException && timeout is { IsCancellationRequested: true })))
+        {
+            _logger.LogWarning("The stuck handler did not answer within {Seconds:0} s.", limit!.Value.TotalSeconds);
+            ObserveAbandoned(call);
+            return StuckResolution.Unresolved($"Stuck handler timed out after {limit.Value.TotalSeconds:0} s.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
+        {
+            _logger.LogError(ex, "The stuck handler failed.");
+            return StuckResolution.Unresolved($"Stuck handler failed: {ex.Message}");
+        }
+    }
+
+    // A handler left behind by the timeout may still fail later: observe it so the error is not unobserved.
+    private static void ObserveAbandoned(Task? call)
+        => call?.ContinueWith(static x => _ = x.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+
     private async Task<StuckContext> CreateStuckContextAsync(ScreenCache screen, StuckReason reason, CompiledNode node, string? branch,
-        string message, CancellationToken token)
+        string message, int attempt, CancellationToken token)
     {
         Frame? frame = null;
         try
@@ -507,7 +600,7 @@ public sealed class RunSession
             Frame = frame,
             RecentSteps = History.Recent(Options.StuckContextSteps),
             Variables = Top.Scope.Snapshot(),
-            Attempt = _stuckAttempts,
+            Attempt = attempt,
             AiBudget = AiBudget,
         };
     }
@@ -520,28 +613,43 @@ public sealed class RunSession
             case StuckResolutionKind.Stop:
                 return Transition.End(SessionState.Stopped, null, resolution.Note ?? message);
             case StuckResolutionKind.Retry:
-                await ReplayAsync(screen, resolution, token);
+                if (!await TryReplayAsync(screen, resolution, token))
+                    break;
                 return Transition.Goto(node.Id);
             case StuckResolutionKind.JumpTo when resolution.Module is null:
                 if (resolution.NodeId is null || !Top.Graph.Nodes.ContainsKey(resolution.NodeId))
                     break;
-                await ReplayAsync(screen, resolution, token);
+                if (!await TryReplayAsync(screen, resolution, token))
+                    break;
                 return Transition.Goto(resolution.NodeId);
             case StuckResolutionKind.JumpTo:
-                if (!Project.Modules.TryGetValue(resolution.Module, out CompiledGraph? module))
+            {
+                // Tail call: the target module replaces the stuck one, called by the same caller.
+                if (IsRoot || !Project.Modules.TryGetValue(resolution.Module, out CompiledGraph? module))
                     break;
-                await ReplayAsync(screen, resolution, token);
-                return await EnterModuleAsync(screen, node, module, resolution.NodeId, token);
+                string? start = resolution.NodeId ?? module.EntryNodeId;
+                if (start is null || !module.Nodes.ContainsKey(start))
+                    break;
+                if (!await TryReplayAsync(screen, resolution, token))
+                    break;
+                string caller = Top.CallerNodeId!;
+                _stack.RemoveAt(_stack.Count - 1);
+                PushModule(module, caller);
+                return Transition.Goto(start);
+            }
             case StuckResolutionKind.ExitModule when resolution.Result is not null:
-                await ReplayAsync(screen, resolution, token);
+            {
+                if (!await TryReplayAsync(screen, resolution, token))
+                    break;
                 if (IsRoot)
                     return Transition.End(SessionState.Completed, resolution.Result, resolution.Note);
                 string caller = Top.CallerNodeId!;
                 _stack.RemoveAt(_stack.Count - 1);
                 return Transition.Follow(caller, resolution.Result);
+            }
         }
 
-        // Unresolved (or a resolution pointing nowhere): leave modules until a caller handles "stuck".
+        // Unresolved (or a resolution pointing nowhere, or whose replay failed): leave modules until a caller handles "stuck".
         while (!IsRoot)
         {
             string caller = Top.CallerNodeId!;
@@ -552,14 +660,29 @@ public sealed class RunSession
         return Transition.End(SessionState.Stuck, null, message);
     }
 
+    // A replay failing on a live device is a failed attempt (false); a lost device or a stop propagates.
+    private async Task<bool> TryReplayAsync(ScreenCache screen, StuckResolution resolution, CancellationToken token)
+    {
+        try
+        {
+            await ReplayAsync(screen, resolution, token);
+            return true;
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && !_lostSource.IsCancellationRequested && Device.IsAlive)
+        {
+            _logger.LogWarning(ex, "Replaying the stuck resolution failed.");
+            screen.Invalidate();
+            return false;
+        }
+    }
+
     private async Task ReplayAsync(ScreenCache screen, StuckResolution resolution, CancellationToken token)
     {
         if (resolution.Actions.Count == 0)
             return;
-        Size current = await Device.GetScreenSizeAsync(token);
-        double sx = resolution.ScreenWidth is int w and > 0 ? (double)current.Width / w : 1;
-        double sy = resolution.ScreenHeight is int h and > 0 ? (double)current.Height / h : 1;
-        Point Scale(int x, int y) => new((int)Math.Round(x * sx), (int)Math.Round(y * sy));
+        // Points are normalized 0..1 (see ReplayAction): map them onto this device's screen.
+        Size size = await Device.GetScreenSizeAsync(token);
+        Point ToScreen(double x, double y) => new(ToPixel(x, size.Width), ToPixel(y, size.Height));
         IAndroidDevice? android = Device as IAndroidDevice;
         foreach (ReplayAction action in resolution.Actions)
         {
@@ -567,13 +690,13 @@ public sealed class RunSession
             switch (action.Kind)
             {
                 case ReplayActionKind.Tap:
-                    await Device.TapAsync(Scale(action.X, action.Y), token);
+                    await Device.TapAsync(ToScreen(action.X, action.Y), token);
                     break;
                 case ReplayActionKind.LongPress:
-                    await Device.LongPressAsync(Scale(action.X, action.Y), duration, token);
+                    await Device.LongPressAsync(ToScreen(action.X, action.Y), duration, token);
                     break;
                 case ReplayActionKind.Swipe:
-                    await Device.SwipeAsync(Scale(action.X, action.Y), Scale(action.ToX, action.ToY), duration, token);
+                    await Device.SwipeAsync(ToScreen(action.X, action.Y), ToScreen(action.ToX, action.ToY), duration, token);
                     break;
                 case ReplayActionKind.Key when action.Key is DeviceKey key:
                     await Device.KeyAsync(key, token);
@@ -593,6 +716,15 @@ public sealed class RunSession
             }
         }
         screen.Invalidate();
+    }
+
+    // Normalized coordinate (clamped to 0..1, NaN = 0) to a pixel inside a screen side of `size` pixels.
+    internal static int ToPixel(double value, int size)
+    {
+        if (size <= 0)
+            return 0;
+        double clamped = double.IsNaN(value) ? 0 : Math.Clamp(value, 0, 1);
+        return Math.Min(size - 1, (int)Math.Round(clamped * size));
     }
 
     private async Task WaitIfPausedAsync(CancellationToken token)
