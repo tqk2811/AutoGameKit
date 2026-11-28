@@ -334,11 +334,26 @@ public sealed class RunSession
         Raise(StepCompleted, new StepEventArgs(this, module, node.Id, node.Node.Type, record));
 
         string key = NodeKey(module, node.Id);
-        // The node a resolution led to went on normally: the stuck is behind.
-        if (_pendingOutcome is { Outcome: null, TargetKey: string target } pending && target == key && failure is null
-            && branch is not null && !IsStuckBranch(node, branch) && frame.Graph.TryGetNext(node.Id, branch, out _))
+        if (_pendingOutcome is { Outcome: null } pending)
         {
-            pending.Outcome = StuckOutcome.Escaped;
+            if (pending.NeedsConfirmation)
+            {
+                // An endless loop or no progress: running on proves nothing (the node may run its connected branch
+                // straight back into the loop). Escaped only on a screen different from the stuck one or after
+                // EscapeSteps steps without a new stuck; real progress (ReportProgress) settles it earlier.
+                pending.StepsSinceApplied++;
+                if ((pending.StuckScreen is ulong stuckScreen && screen.LastHash is ulong now && !_progress.IsSameScreen(stuckScreen, now))
+                    || pending.StepsSinceApplied >= EscapeSteps)
+                {
+                    pending.Outcome = StuckOutcome.Escaped;
+                }
+            }
+            // The node a resolution led to went on normally: the stuck is behind.
+            else if (pending.TargetKey is string target && target == key && failure is null
+                && branch is not null && !IsStuckBranch(node, branch) && frame.Graph.TryGetNext(node.Id, branch, out _))
+            {
+                pending.Outcome = StuckOutcome.Escaped;
+            }
         }
 
         if (failure is StuckReason reason)
@@ -392,6 +407,13 @@ public sealed class RunSession
         }
         return Transition.Follow(node.Id, branch!);
     }
+
+    // Steps without a new stuck that confirm a resolution of an endless loop or no progress (see RunOptions.StuckEscapeSteps).
+    private int EscapeSteps => Options.StuckEscapeSteps > 0
+        ? Options.StuckEscapeSteps
+        : Math.Max(1, Options.MaxCycleLength) * Math.Max(2, Options.MaxCycleRepeats);
+
+    private static bool NeedsEscapeConfirmation(StuckReason reason) => reason is StuckReason.RepeatedState or StuckReason.NoProgress;
 
     private static string NodeKey(string? module, string nodeId) => (module ?? "") + "/" + nodeId;
 
@@ -488,7 +510,11 @@ public sealed class RunSession
         string key = NodeKey(frame.Graph.Module, node.Id);
         if (_pendingOutcome is PendingOutcome previous)
         {
-            previous.Outcome ??= key == previous.NodeKey || key == previous.TargetKey ? StuckOutcome.StuckAgain : StuckOutcome.Unknown;
+            // A loop or no progress again before the escape was confirmed is the same stuck, wherever in the loop it is reported.
+            previous.Outcome ??= key == previous.NodeKey || key == previous.TargetKey
+                || (previous.NeedsConfirmation && NeedsEscapeConfirmation(reason))
+                    ? StuckOutcome.StuckAgain
+                    : StuckOutcome.Unknown;
             await FlushOutcomeAsync();
         }
         int attempt = _stuckAttempts.GetValueOrDefault(key);
@@ -498,6 +524,7 @@ public sealed class RunSession
         bool capReached = false;
         bool asked = false;
         StuckContext context = await CreateStuckContextAsync(screen, reason, node, branch, message, attempt, token);
+        ulong? stuckScreen = screen.LastHash;
         try
         {
             if (attempt >= Options.MaxStuckAttemptsPerNode)
@@ -549,7 +576,11 @@ public sealed class RunSession
         if (asked && Services.StuckHandler is IStuckOutcomeObserver
             && resolution.Kind is StuckResolutionKind.Retry or StuckResolutionKind.JumpTo or StuckResolutionKind.ExitModule)
         {
-            _pendingOutcome = new PendingOutcome(reported, resolution, key);
+            _pendingOutcome = new PendingOutcome(reported, resolution, key)
+            {
+                NeedsConfirmation = NeedsEscapeConfirmation(reason),
+                StuckScreen = stuckScreen,
+            };
         }
         return await ApplyAsync(screen, resolution, node, message, token);
     }
@@ -959,6 +990,18 @@ public sealed class RunSession
 
         /// <summary>Node key the resolution led to; null until applied (or for an exit).</summary>
         public string? TargetKey { get; set; }
+
+        /// <summary>
+        /// Stuck of an endless loop or no progress (<see cref="StuckReason.RepeatedState"/>, <see cref="StuckReason.NoProgress"/>):
+        /// reaching the target node is no evidence, the escape needs real progress, a new screen or enough steps.
+        /// </summary>
+        public bool NeedsConfirmation { get; init; }
+
+        /// <summary>Screen signature at the stuck; null when none was captured.</summary>
+        public ulong? StuckScreen { get; init; }
+
+        /// <summary>Steps run since the resolution was applied (only counted when <see cref="NeedsConfirmation"/>).</summary>
+        public int StepsSinceApplied { get; set; }
 
         /// <summary>Settled outcome waiting to be reported; null while still open.</summary>
         public StuckOutcome? Outcome { get; set; }

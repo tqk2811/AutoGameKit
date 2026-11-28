@@ -77,13 +77,62 @@ public class StuckOutcomeTests
     [Fact]
     public async Task SessionEndingBeforeAnyEvidence_IsUnknown()
     {
-        // Exit Main with "success": the caller goes on to the project's end, no progress event, no new stuck.
-        ObservingHandler handler = new(_ => StuckResolution.ExitModule("success"));
+        // Retry a loop, then the session is stopped before the escape is confirmed.
+        RunSession? session = null;
+        ObservingHandler handler = new(_ =>
+        {
+            session!.Stop();
+            return StuckResolution.Retry([]);
+        });
+        session = LoopSession(handler, new RunOptions { MaxCycleRepeats = 3 });
 
-        RunResult result = await CreateSession(handler).RunAsync(Token);
+        RunResult result = await session.RunAsync(Token);
 
-        Assert.Equal(SessionState.Completed, result.State);
+        Assert.Equal(SessionState.Stopped, result.State);
         Assert.Equal([StuckOutcome.Unknown], handler.Outcomes.Select(x => x.Outcome).ToArray());
+    }
+
+    // Main: in -> a -> a ... (one node looping on a static screen) or in -> a -> b -> a ... (two-node cycle).
+    private static RunSession LoopSession(IStuckHandler handler, RunOptions options, bool twoNodes = false)
+        => new(Compile(WithMain(twoNodes
+                ? Flow([Node("in", "flow.entry"), Node("a", "test.branch", ("capture", true)), Node("b", "test.branch")],
+                    Edge("in", "next", "a"), Edge("a", "next", "b"), Edge("b", "next", "a"))
+                : Flow([Node("in", "flow.entry"), Node("a", "test.branch", ("capture", true))],
+                    Edge("in", "next", "a"), Edge("a", "next", "a")))),
+            new FakeDevice(), Catalog.Executors, new RuntimeServices { StuckHandler = handler }, options);
+
+    [Fact]
+    public async Task RetryOfARepeatedState_OnAnUnchangedScreen_IsStuckAgain()
+    {
+        ObservingHandler handler = new(_ => StuckResolution.Retry([]));
+
+        RunResult result = await LoopSession(handler, new RunOptions { MaxCycleRepeats = 3, MaxStuckAttemptsPerNode = 2 }).RunAsync(Token);
+
+        Assert.Equal(SessionState.Stuck, result.State);
+        Assert.All(handler.Contexts, x => Assert.Equal(StuckReason.RepeatedState, x.Reason));
+        Assert.Equal([StuckOutcome.StuckAgain, StuckOutcome.StuckAgain], handler.Outcomes.Select(x => x.Outcome).ToArray());
+    }
+
+    [Fact]
+    public async Task RepeatedStateAgain_AtAnotherNodeOfTheCycle_IsStuckAgain()
+    {
+        ObservingHandler handler = new(_ => StuckResolution.Retry([]));
+
+        await LoopSession(handler, new RunOptions { MaxCycleRepeats = 3, MaxStuckHandlerCalls = 2 }, twoNodes: true).RunAsync(Token);
+
+        // The cycle is reported at its last node: b first, then a after the retry restarted the counting at b.
+        Assert.Equal(["b", "a"], handler.Contexts.Select(x => x.NodeId).ToArray());
+        Assert.Equal(StuckOutcome.StuckAgain, handler.Outcomes[0].Outcome);
+    }
+
+    [Fact]
+    public async Task RetryOfARepeatedState_RunningEnoughStepsWithoutANewStuck_IsEscaped()
+    {
+        ObservingHandler handler = new(_ => StuckResolution.Retry([]));
+
+        await LoopSession(handler, new RunOptions { MaxCycleRepeats = 3, StuckEscapeSteps = 2, MaxStuckAttemptsPerNode = 2 }).RunAsync(Token);
+
+        Assert.Equal([StuckOutcome.Escaped, StuckOutcome.Escaped], handler.Outcomes.Select(x => x.Outcome).ToArray());
     }
 
     [Fact]
@@ -122,7 +171,9 @@ public class StuckOutcomeTests
 
     private sealed class ObservingHandler(Func<StuckContext, StuckResolution> decide) : IStuckHandler, IStuckOutcomeObserver
     {
-        public int Calls { get; private set; }
+        public int Calls => Contexts.Count;
+
+        public List<StuckContext> Contexts { get; } = [];
 
         public List<(StuckContext Context, StuckResolution Resolution, StuckOutcome Outcome)> Outcomes { get; } = [];
 
@@ -134,7 +185,7 @@ public class StuckOutcomeTests
 
         public Task<StuckResolution> HandleAsync(StuckContext context, CancellationToken cancellationToken)
         {
-            Calls++;
+            Contexts.Add(context);
             return Task.FromResult(decide(context));
         }
 
