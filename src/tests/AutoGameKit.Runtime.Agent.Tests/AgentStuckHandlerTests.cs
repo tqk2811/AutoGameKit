@@ -349,18 +349,35 @@ public sealed class AgentStuckHandlerTests : IDisposable
     }
 
     [Fact]
-    public async Task AdvisorThrows_RefundsAndIsUnresolved()
+    public async Task AdvisorThrows_KeepsTheCallCounted_AndIsUnresolved()
     {
+        // The request was handed over: the model may have run (and billed) before the advisor failed.
         _advisor.Answer = (_, _) => throw new InvalidOperationException("boom");
 
         StuckResolution resolution = await CreateHandler().HandleAsync(CreateContext(), Token);
 
         Assert.Equal(RuntimeKind.Unresolved, resolution.Kind);
+        Assert.Single(_budget.Acquired);
+        Assert.Empty(_budget.Refunded);
+    }
+
+    [Fact]
+    public async Task FailureBeforeTheRequestIsSent_Refunds()
+    {
+        RuntimeBudgetQuota quota = new(_budget);
+        Assert.True(quota.TryAcquire("dev", out _));
+        QuotaTrackingAdvisor advisor = new(_advisor, quota);
+        _advisor.Answer = (_, _) => Task.FromResult(VisionAdvice.Failed("fake", "http 500", reachedModel: false));
+
+        await advisor.AdviseAsync(new VisionAdviceRequest { ImagePng = Array.Empty<byte>(), Context = new SituationContext { ProjectId = "proj", ScreenWidth = 20, ScreenHeight = 10 } }, Token);
+
+        Assert.False(quota.ReachedModel);
+        Assert.True(quota.Refund());
         Assert.Equal(_budget.Acquired, _budget.Refunded);
     }
 
     [Fact]
-    public async Task Cancelled_RefundsAndThrows()
+    public async Task CancelledWhileTheAdvisorRuns_KeepsTheCallCounted_AndThrows()
     {
         using CancellationTokenSource cts = new();
         _advisor.Answer = async (_, token) =>
@@ -372,8 +389,9 @@ public sealed class AgentStuckHandlerTests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateHandler().HandleAsync(CreateContext(), cts.Token));
 
+        // The request was already sent: the model may bill it, so the call is not given back.
         Assert.Single(_budget.Acquired);
-        Assert.Equal(_budget.Acquired, _budget.Refunded);
+        Assert.Empty(_budget.Refunded);
     }
 
     [Fact]

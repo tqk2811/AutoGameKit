@@ -20,10 +20,10 @@ namespace AutoGameKit.Runtime.Agent;
 /// <list type="bullet">
 /// <item>Each call builds its own <see cref="StuckResolver"/> whose AI quota is the call's <see cref="StuckContext.AiBudget"/>:
 /// a replayed stored pattern takes nothing, an AI call takes one unit.</item>
-/// <item>The unit is refunded only while the request has not reached the model: the advisor failed before sending it
-/// (<see cref="AgentKind.AdvisorFailed"/> with <see cref="VisionAdvice.ReachedModel"/> false), threw, or was cancelled
-/// before answering. Once the advisor answered with the model reached (new advice, "gave up", refusal, cut or broken
-/// answer...) the unit stays counted, even when the call is cancelled afterwards.</item>
+/// <item>The unit counts as spent from the moment the request is handed to the advisor: the model may be billing even
+/// when the advisor then throws or the call is cancelled. It is refunded only when the advisor answers
+/// <see cref="VisionAdvice.ReachedModel"/> false explicitly (<see cref="AgentKind.AdvisorFailed"/>: HTTP error, CLI
+/// that never started...), or when the call fails before the request was handed over.</item>
 /// <item>Jumps are checked against <see cref="StuckContext.AvailableNodes"/> (sanitizer, then converter); they stay in the stuck graph.
 /// The store is searched in the stuck graph only (a null module is the project graph); a stored pattern of another
 /// module (store searched with <see cref="StuckResolverOptions.MatchModule"/> off) keeps its device actions but loses its jumps.</item>

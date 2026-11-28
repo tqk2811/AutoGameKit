@@ -7,8 +7,9 @@ namespace AutoGameKit.Runtime.Agent;
 /// <summary>
 /// The Agent quota of ONE stuck call, backed by the Runtime budget of its device: remembers the ticket it took so
 /// the handler can refund exactly that call. Not shared between calls.
-/// <para>Once <see cref="MarkReachedModel"/> is called (the advisor's request reached the model) the call is
-/// spent for good: <see cref="Refund"/> no longer gives it back, whatever happens after (a cancel while saving).</para>
+/// <para>Once <see cref="MarkReachedModel"/> is called (the advisor's request is about to go out, so the model may be
+/// billing) the call is spent: <see cref="Refund"/> no longer gives it back, whatever happens after (the advisor throws,
+/// a cancel), unless the advisor answers that the model surely never ran (<see cref="ClearReachedModel"/>).</para>
 /// </summary>
 internal sealed class RuntimeBudgetQuota : IAiQuota
 {
@@ -25,17 +26,24 @@ internal sealed class RuntimeBudgetQuota : IAiQuota
         get { lock (_lock) return _ticket; }
     }
 
-    /// <summary>True once the model was reached: the call can no longer be refunded.</summary>
+    /// <summary>True once the request was sent (the model may have run): the call can no longer be refunded.</summary>
     public bool ReachedModel
     {
         get { lock (_lock) return _reachedModel; }
     }
 
-    /// <summary>The advisor's request reached the model: keep the call counted.</summary>
+    /// <summary>The advisor's request is being sent: keep the call counted.</summary>
     public void MarkReachedModel()
     {
         lock (_lock)
             _reachedModel = true;
+    }
+
+    /// <summary>The advisor answered that its request never reached the model: the call may be refunded again.</summary>
+    public void ClearReachedModel()
+    {
+        lock (_lock)
+            _reachedModel = false;
     }
 
     public bool TryAcquire(string deviceId, out TimeSpan retryAfter)
