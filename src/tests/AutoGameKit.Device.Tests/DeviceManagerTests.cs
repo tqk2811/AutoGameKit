@@ -34,11 +34,15 @@ public class DeviceManagerTests
     [Fact]
     public async Task OpenAsync_ConcurrentCallsForSameDevice_OpenOnce()
     {
-        FakeDeviceProvider provider = new(DevicePlatform.Android, 1) { OpenDelay = TimeSpan.FromMilliseconds(100) };
+        TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1) { OpenGate = gate.Task };
         await using DeviceManager manager = new([provider]);
         DeviceInfo info = provider.Devices[0];
 
-        IDevice[] devices = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => manager.OpenAsync(info, Ct)));
+        Task<IDevice>[] opens = Enumerable.Range(0, 10).Select(_ => manager.OpenAsync(info, Ct)).ToArray();
+        await provider.OpenStarted.WaitAsync(Guard, Ct);
+        gate.SetResult();
+        IDevice[] devices = await Task.WhenAll(opens);
 
         Assert.Equal(1, provider.OpenCount);
         Assert.All(devices, d => Assert.Same(devices[0], d));
@@ -160,6 +164,120 @@ public class DeviceManagerTests
 
         Assert.True(device.IsDisposed);
         Assert.Empty(manager.OpenDevices);
+    }
+
+    [Fact]
+    public async Task OpenAsync_DoesNotPassCallerTokenToProvider()
+    {
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1);
+        await using DeviceManager manager = new([provider]);
+        using CancellationTokenSource cts = new();
+
+        await manager.OpenAsync(provider.Devices[0], cts.Token);
+
+        Assert.All(provider.ReceivedTokens, t => Assert.False(t.CanBeCanceled));
+    }
+
+    [Fact]
+    public async Task OpenAsync_CancelOneCaller_OtherCallerStillGetsDevice()
+    {
+        TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1) { OpenGate = gate.Task };
+        await using DeviceManager manager = new([provider]);
+        DeviceInfo info = provider.Devices[0];
+        using CancellationTokenSource first = new();
+
+        Task<IDevice> cancelled = manager.OpenAsync(info, first.Token);
+        Task<IDevice> other = manager.OpenAsync(info, Ct);
+        await provider.OpenStarted.WaitAsync(Guard, Ct);
+        first.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        gate.SetResult();
+
+        IDevice device = await other.WaitAsync(Guard, Ct);
+        Assert.Equal(1, provider.OpenCount);
+        Assert.Same(device, Assert.Single(manager.OpenDevices));
+    }
+
+    [Fact]
+    public async Task OpenAsync_CallerCancelledThenOpenFails_EntryIsRemovedAndNextOpenRetries()
+    {
+        // Synchronous continuations: SetResult runs the failing open, and the manager's handling of
+        // that failure, before it returns.
+        TaskCompletionSource gate = new();
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1, failFirstOpens: 1) { OpenGate = gate.Task };
+        await using DeviceManager manager = new([provider]);
+        DeviceInfo info = provider.Devices[0];
+        using CancellationTokenSource cts = new();
+
+        Task<IDevice> open = manager.OpenAsync(info, cts.Token);
+        await provider.OpenStarted.WaitAsync(Guard, Ct);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => open);
+        // The open fails after its only caller left: the failure must still clear the entry.
+        gate.SetResult();
+
+        IDevice device = await manager.OpenAsync(info, Ct);
+        Assert.Equal(2, provider.OpenCount);
+        Assert.Equal(info, device.Info);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileOpenRuns_DisposesDeviceAndOpenThrowsObjectDisposed()
+    {
+        TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1) { OpenGate = gate.Task };
+        DeviceManager manager = new([provider]);
+
+        Task<IDevice> open = manager.OpenAsync(provider.Devices[0], Ct);
+        await provider.OpenStarted.WaitAsync(Guard, Ct);
+        Task dispose = manager.DisposeAsync().AsTask();
+        Assert.False(dispose.IsCompleted, "Dispose must wait for the running open.");
+        gate.SetResult();
+
+        await dispose.WaitAsync(Guard, Ct);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => open);
+        FakeDevice created = Assert.Single(provider.Created);
+        Assert.True(created.IsDisposed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.OpenAsync(provider.Devices[0], Ct));
+    }
+
+    [Fact]
+    public async Task CloseAsync_WhileOpenRuns_WaitsThenDisposes()
+    {
+        TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1) { OpenGate = gate.Task };
+        await using DeviceManager manager = new([provider]);
+        DeviceInfo info = provider.Devices[0];
+
+        Task<IDevice> open = manager.OpenAsync(info, Ct);
+        await provider.OpenStarted.WaitAsync(Guard, Ct);
+        Task close = manager.CloseAsync(info.Key);
+        Assert.False(close.IsCompleted, "Close must wait for the running open.");
+        gate.SetResult();
+
+        await close.WaitAsync(Guard, Ct);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => open);
+        Assert.True(Assert.Single(provider.Created).IsDisposed);
+        Assert.Empty(manager.OpenDevices);
+    }
+
+    [Fact]
+    public async Task OpenAsync_DeadDevice_IsDisposedAndReopened()
+    {
+        FakeDeviceProvider provider = new(DevicePlatform.Android, 1);
+        await using DeviceManager manager = new([provider]);
+        DeviceInfo info = provider.Devices[0];
+        FakeDevice first = (FakeDevice)await manager.OpenAsync(info, Ct);
+
+        first.Kill();
+        Assert.Empty(manager.OpenDevices);
+        IDevice second = await manager.OpenAsync(info, Ct);
+
+        Assert.NotSame(first, second);
+        Assert.True(first.IsDisposed);
+        Assert.Equal(2, provider.OpenCount);
+        Assert.Same(second, Assert.Single(manager.OpenDevices));
     }
 
     private static void InterlockedMax(ref int target, int value)

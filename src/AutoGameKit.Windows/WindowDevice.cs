@@ -39,6 +39,11 @@ public sealed class WindowDevice : IDevice
 
     public DeviceInfo Info { get; }
 
+    public bool IsAlive => Volatile.Read(ref _disposed) == 0 && _window.IsWindow;
+
+    // Not raised yet: dead devices are only detected through IsAlive.
+    public event EventHandler? Disconnected { add { } remove { } }
+
     public nint Handle => _window.WindowHandle;
 
     internal static WindowDevice Open(DeviceInfo info, nint hwnd, WindowDeviceOptions options)

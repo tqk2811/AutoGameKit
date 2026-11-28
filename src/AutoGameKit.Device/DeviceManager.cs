@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using AutoGameKit.Device.Interfaces;
 using AutoGameKit.Device.Models;
@@ -13,6 +12,15 @@ namespace AutoGameKit.Device;
 /// dispose them; use <see cref="CloseAsync"/> or dispose the manager. Providers are not owned.
 /// </para>
 /// <para>
+/// Each device key has one entry that moves Opening → Open, Opening → Faulted (removed at once, so the
+/// next call retries) or Opening/Open → Closed (by <see cref="CloseAsync"/>, <see cref="DisposeAsync"/>,
+/// or when <see cref="OpenAsync"/> finds the opened device dead and replaces it). The open of an entry
+/// runs on its own, without any caller's token: a caller that gives up only stops waiting. Whoever
+/// moves an entry to Closed waits for its open to finish and then disposes the device; a device whose
+/// open finishes after its entry was closed is disposed by the open itself, and that open throws
+/// <see cref="ObjectDisposedException"/>. So no opened device is ever left undisposed.
+/// </para>
+/// <para>
 /// Runtime (phase 3) runs one graph per device: one session per device, every session in parallel.
 /// <see cref="RunOnEachAsync"/> is the building block for that: a failure on one device never stops
 /// the others.
@@ -21,8 +29,13 @@ namespace AutoGameKit.Device;
 public sealed class DeviceManager : IAsyncDisposable
 {
     private readonly IReadOnlyList<IDeviceProvider> _providers;
-    private readonly ConcurrentDictionary<string, Lazy<Task<IDevice>>> _devices = new();
-    private int _disposed;
+
+    // Guards _entries, every Entry.State/Device and _disposeTask. Every critical section is short and
+    // synchronous (no await inside), so a plain lock is enough; waiting on opens and disposing devices
+    // always happens after leaving it.
+    private readonly Lock _sync = new();
+    private readonly Dictionary<string, Entry> _entries = [];
+    private Task? _disposeTask;
 
     public DeviceManager(IEnumerable<IDeviceProvider> providers)
     {
@@ -34,58 +47,100 @@ public sealed class DeviceManager : IAsyncDisposable
 
     public IReadOnlyList<IDeviceProvider> Providers => _providers;
 
-    /// <summary>Devices opened and not closed yet (only those whose open finished successfully).</summary>
-    public IReadOnlyList<IDevice> OpenDevices => _devices.Values
-        .Where(x => x.IsValueCreated && x.Value.IsCompletedSuccessfully)
-        .Select(x => x.Value.Result)
-        .ToList();
+    /// <summary>Devices whose open finished, that are still alive and not closed.</summary>
+    public IReadOnlyList<IDevice> OpenDevices
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _entries.Values
+                    .Where(x => x.State == EntryState.Open && x.Device!.IsAlive)
+                    .Select(x => x.Device!)
+                    .ToList();
+            }
+        }
+    }
 
     /// <summary>Lists devices of all providers, querying providers in parallel.</summary>
     public async Task<IReadOnlyList<DeviceInfo>> ListAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
+        lock (_sync)
+            ThrowIfDisposed();
         IReadOnlyList<DeviceInfo>[] lists = await Task.WhenAll(_providers.Select(x => x.ListAsync(cancellationToken)));
         return lists.SelectMany(x => x).ToList();
     }
 
     /// <summary>
     /// Opens a device, or returns the already opened instance with the same <see cref="DeviceInfo.Key"/>.
-    /// Concurrent calls for the same key share one open. A failed open is forgotten so it can be retried.
+    /// Concurrent calls for the same key share one open; cancelling one caller does not cancel the open
+    /// for the others. A failed open is forgotten so it can be retried. An opened device that is no
+    /// longer <see cref="IDevice.IsAlive"/> is disposed and opened again.
     /// </summary>
+    /// <exception cref="ObjectDisposedException">The manager was disposed (also when it happens while the open runs).</exception>
     public async Task<IDevice> OpenAsync(DeviceInfo info, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(info);
-        ThrowIfDisposed();
         IDeviceProvider provider = _providers.FirstOrDefault(x => x.Platform == info.Platform)
             ?? throw new InvalidOperationException($"No provider for platform {info.Platform}.");
 
-        // The open itself is not tied to the first caller's token: other callers may be waiting on it.
-        Lazy<Task<IDevice>> lazy = _devices.GetOrAdd(info.Key,
-            _ => new Lazy<Task<IDevice>>(() => provider.OpenAsync(info, CancellationToken.None)));
-        try
+        Entry entry;
+        Entry? dead = null;
+        lock (_sync)
         {
-            return await lazy.Value.WaitAsync(cancellationToken);
+            ThrowIfDisposed();
+            if (_entries.TryGetValue(info.Key, out Entry? existing)
+                && (existing.State == EntryState.Opening || existing.Device!.IsAlive))
+            {
+                entry = existing;
+            }
+            else
+            {
+                if (existing is not null)
+                {
+                    // Open but dead: this call takes it out and replaces it.
+                    existing.State = EntryState.Closed;
+                    dead = existing;
+                }
+                entry = new Entry(info);
+                _entries[info.Key] = entry;
+                // Task.Run: a provider that blocks before its first await must not run inside the lock.
+                entry.OpenTask = Task.Run(() => OpenEntryAsync(provider, entry));
+            }
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        if (dead is not null)
         {
-            _devices.TryRemove(new KeyValuePair<string, Lazy<Task<IDevice>>>(info.Key, lazy));
-            throw;
+            // The device is gone anyway; a failing dispose must not stop the reopen.
+            try
+            {
+                await DisposeEntryAsync(dead);
+            }
+            catch (Exception)
+            {
+            }
         }
+        return await entry.OpenTask.WaitAsync(cancellationToken);
     }
 
     /// <summary>Opens every device in <paramref name="infos"/> in parallel.</summary>
     public async Task<IReadOnlyList<IDevice>> OpenAllAsync(IEnumerable<DeviceInfo> infos, CancellationToken cancellationToken = default)
         => await Task.WhenAll(infos.Select(x => OpenAsync(x, cancellationToken)));
 
-    /// <summary>Closes and disposes an opened device. Unknown keys are ignored.</summary>
+    /// <summary>
+    /// Closes and disposes an opened device. An open still running is waited for (and its callers get
+    /// <see cref="ObjectDisposedException"/>). Unknown keys are ignored.
+    /// </summary>
     public async Task CloseAsync(string deviceKey)
     {
-        if (_devices.TryRemove(deviceKey, out Lazy<Task<IDevice>>? lazy) && lazy.IsValueCreated)
+        ArgumentNullException.ThrowIfNull(deviceKey);
+        Entry? entry;
+        lock (_sync)
         {
-            IDevice? device = await TryGetAsync(lazy.Value);
-            if (device is not null)
-                await device.DisposeAsync();
+            if (!_entries.Remove(deviceKey, out entry))
+                return;
+            entry.State = EntryState.Closed;
         }
+        await DisposeEntryAsync(entry);
     }
 
     /// <summary>
@@ -140,16 +195,38 @@ public sealed class DeviceManager : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Closes every device, waiting for opens still running. Opens finishing later are disposed and
+    /// throw <see cref="ObjectDisposedException"/>. Calling it again waits for the same work.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
+        Task task;
+        lock (_sync)
+        {
+            if (_disposeTask is null)
+            {
+                List<Entry> entries = _entries.Values.ToList();
+                _entries.Clear();
+                foreach (Entry entry in entries)
+                    entry.State = EntryState.Closed;
+                _disposeTask = DisposeEntriesAsync(entries);
+            }
+            task = _disposeTask;
+        }
+        await task;
+    }
+
+    private static async Task DisposeEntriesAsync(List<Entry> entries)
+    {
+        // Leave the lock of DisposeAsync before awaiting anything.
+        await Task.Yield();
         List<Exception> errors = [];
-        foreach (string key in _devices.Keys.ToList())
+        foreach (Entry entry in entries)
         {
             try
             {
-                await CloseAsync(key);
+                await DisposeEntryAsync(entry);
             }
             catch (Exception ex)
             {
@@ -160,18 +237,95 @@ public sealed class DeviceManager : IAsyncDisposable
             throw new AggregateException("Some devices failed to close.", errors);
     }
 
-    private static async Task<IDevice?> TryGetAsync(Task<IDevice> task)
+    /// <summary>Runs the provider open of <paramref name="entry"/> and settles the entry state.</summary>
+    private async Task<IDevice> OpenEntryAsync(IDeviceProvider provider, Entry entry)
     {
+        IDevice device;
         try
         {
-            return await task;
+            device = await provider.OpenAsync(entry.Info, CancellationToken.None);
         }
-        catch
+        catch (Exception)
         {
-            // Open failed: nothing to dispose.
-            return null;
+            lock (_sync)
+            {
+                // Removed because of the open's own outcome, whatever happened to its callers.
+                if (entry.State == EntryState.Opening)
+                {
+                    entry.State = EntryState.Faulted;
+                    _entries.Remove(entry.Info.Key);
+                }
+            }
+            throw;
         }
+
+        lock (_sync)
+        {
+            if (entry.State == EntryState.Opening)
+            {
+                entry.State = EntryState.Open;
+                entry.Device = device;
+                return device;
+            }
+        }
+
+        // Closed (CloseAsync or DisposeAsync) while the provider was opening: nobody else will ever
+        // see this device, so it is disposed here.
+        Exception? disposeError = null;
+        try
+        {
+            await device.DisposeAsync();
+        }
+        catch (Exception ex)
+        {
+            disposeError = ex;
+        }
+        throw new ObjectDisposedException($"Device {entry.Info.Key} was closed while it was opening.", disposeError);
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed != 0, this);
+    /// <summary>Waits for the open of a closed entry and disposes its device, if the open owns one.</summary>
+    private static async Task DisposeEntryAsync(Entry entry)
+    {
+        IDevice device;
+        try
+        {
+            device = await entry.OpenTask;
+        }
+        catch (Exception)
+        {
+            // Open failed, or saw the entry closed and disposed the device itself.
+            return;
+        }
+        await device.DisposeAsync();
+    }
+
+    /// <summary>Caller holds <see cref="_sync"/>.</summary>
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
+
+    private enum EntryState
+    {
+        Opening,
+        Open,
+        Faulted,
+        Closed,
+    }
+
+    private sealed class Entry
+    {
+        public Entry(DeviceInfo info)
+        {
+            Info = info;
+        }
+
+        public DeviceInfo Info { get; }
+
+        /// <summary>Guarded by <see cref="_sync"/>.</summary>
+        public EntryState State { get; set; } = EntryState.Opening;
+
+        /// <summary>Set when <see cref="State"/> becomes Open; guarded by <see cref="_sync"/>.</summary>
+        public IDevice? Device { get; set; }
+
+        /// <summary>Assigned once, under <see cref="_sync"/>, right after the entry is created.</summary>
+        public Task<IDevice> OpenTask { get; set; } = null!;
+    }
 }

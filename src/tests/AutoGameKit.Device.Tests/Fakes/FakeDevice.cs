@@ -24,6 +24,19 @@ public sealed class FakeDevice : IDevice
 
     public bool IsDisposed { get; private set; }
 
+    private volatile bool _killed;
+
+    public bool IsAlive => !_killed && !IsDisposed;
+
+    public event EventHandler? Disconnected;
+
+    /// <summary>Simulates the device going away (cable pulled, window closed).</summary>
+    public void Kill()
+    {
+        _killed = true;
+        Disconnected?.Invoke(this, EventArgs.Empty);
+    }
+
     public Task<Size> GetScreenSizeAsync(CancellationToken cancellationToken = default) => Task.FromResult(ScreenSize);
 
     public Task<Frame> CaptureAsync(CancellationToken cancellationToken = default)

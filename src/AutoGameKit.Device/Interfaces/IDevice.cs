@@ -18,6 +18,19 @@ public interface IDevice : IAsyncDisposable
 {
     DeviceInfo Info { get; }
 
+    /// <summary>
+    /// False once the device is known to be gone (window closed, adb connection or scrcpy session lost)
+    /// or disposed. A dead device never comes back: open a new one. <c>DeviceManager.OpenAsync</c>
+    /// replaces a dead device automatically.
+    /// </summary>
+    bool IsAlive { get; }
+
+    /// <summary>
+    /// Raised at most once, when the device notices it is gone (<see cref="IsAlive"/> turns false for a
+    /// reason other than dispose). May be raised on any thread; handlers must not block.
+    /// </summary>
+    event EventHandler? Disconnected;
+
     /// <summary>Current screen size in device pixels (may change on rotation or window resize).</summary>
     Task<Size> GetScreenSizeAsync(CancellationToken cancellationToken = default);
 

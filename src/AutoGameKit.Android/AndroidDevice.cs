@@ -27,6 +27,11 @@ public sealed class AndroidDevice : IAndroidDevice
 
     public DeviceInfo Info { get; }
 
+    public bool IsAlive => Volatile.Read(ref _disposed) == 0;
+
+    // Not raised yet: dead devices are only detected through IsAlive.
+    public event EventHandler? Disconnected { add { } remove { } }
+
     public async Task<Size> GetScreenSizeAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
