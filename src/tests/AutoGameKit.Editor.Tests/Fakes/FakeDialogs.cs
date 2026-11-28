@@ -20,7 +20,14 @@ internal sealed class FakeDialogs : IDialogService
 
     public bool ShowSettings(SettingsViewModel settings) => false;
 
-    public bool? AskYesNoCancel(string title, string message) => YesNoCancel;
+    /// <summary>Runs while the save/discard question is shown (e.g. an agent change arriving meanwhile).</summary>
+    public Action? WhileAsking { get; set; }
+
+    public bool? AskYesNoCancel(string title, string message)
+    {
+        WhileAsking?.Invoke();
+        return YesNoCancel;
+    }
 
     public void ShowError(string title, string message) => Errors.Add($"{title}: {message}");
 }

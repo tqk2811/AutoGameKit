@@ -27,7 +27,7 @@ public partial class MainWindow : Window
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
-        if (ViewModel is { } vm && !vm.ConfirmDiscard())
+        if (ViewModel is { } vm && !vm.ConfirmClose())
             e.Cancel = true;
     }
 

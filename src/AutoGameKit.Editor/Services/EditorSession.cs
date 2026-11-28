@@ -21,7 +21,9 @@ namespace AutoGameKit.Editor.Services;
 public sealed class EditorSession : IDisposable
 {
     private readonly Lock _sync = new();
+    private readonly Lock _agentGate = new();
     private GraphDocument? _document;
+    private int _agentBlocks;
 
     public EditorSession(CommandCatalog catalog, EditAuthor user)
     {
@@ -73,6 +75,41 @@ public sealed class EditorSession : IDisposable
     /// <summary>Applies <paramref name="edit"/> as the Editor user.</summary>
     public EditResult Execute(IGraphEdit edit) => RequireDocument().Execute(edit, User);
 
+    /// <summary>True while <see cref="BlockAgentEdits"/> is held: agent changes are refused.</summary>
+    public bool AgentEditsBlocked
+    {
+        get
+        {
+            lock (_agentGate)
+                return _agentBlocks > 0;
+        }
+    }
+
+    /// <summary>
+    /// Refuses agent changes (<see cref="EditorBusyException"/>) until the result is disposed: held while the user is
+    /// asked to save/discard before a project is replaced or the Editor closes, so the answer covers every change.
+    /// Waits for an agent change in progress to end first. Can be nested.
+    /// </summary>
+    public IDisposable BlockAgentEdits()
+    {
+        lock (_agentGate)
+            _agentBlocks++;
+        return new AgentEditBlock(this);
+    }
+
+    /// <summary>Runs an agent change on the open document, unless agent changes are blocked.</summary>
+    /// <exception cref="EditorBusyException">Agent changes are blocked.</exception>
+    public T RunAgentEdit<T>(Func<GraphDocument, T> edit)
+    {
+        ArgumentNullException.ThrowIfNull(edit);
+        lock (_agentGate)
+        {
+            if (_agentBlocks > 0)
+                throw new EditorBusyException();
+            return edit(RequireDocument());
+        }
+    }
+
     public void Close() => Replace(null);
 
     public void Dispose() => Close();
@@ -87,6 +124,12 @@ public sealed class EditorSession : IDisposable
                 Nodes = [new GraphNode { Id = "start", Type = EntryCommand.Id, Position = new NodePosition(0, 0) }],
             },
         };
+
+    internal void ReleaseAgentEdits()
+    {
+        lock (_agentGate)
+            _agentBlocks--;
+    }
 
     private void Replace(GraphDocument? document)
     {

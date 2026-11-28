@@ -244,16 +244,19 @@ public sealed class GraphTools(EditorSession session)
     public string Disconnect(string from, string branch, [Description("Module name; empty = project graph.")] string? module = null) => Execute(new DisconnectEdit(Scope(module), from, branch));
 
     [McpServerTool(Name = "undo"), Description("Undoes the last change, whoever made it (user or agent).")]
-    public string Undo() => Describe(session.RequireDocument().Undo(Author()));
+    public string Undo() => Describe(Write(document => document.Undo(Author())));
 
     [McpServerTool(Name = "redo"), Description("Redoes the last undone change.")]
-    public string Redo() => Describe(session.RequireDocument().Redo(Author()));
+    public string Redo() => Describe(Write(document => document.Redo(Author())));
 
     [McpServerTool(Name = "save_project"), Description("Saves the project to its folder.")]
     public string SaveProject()
     {
-        GraphDocument document = session.RequireDocument();
-        document.Save();
+        GraphDocument document = Write(document =>
+        {
+            document.Save();
+            return document;
+        });
         return Serialize(new { saved = true, folder = document.Folder?.RootPath, document.Current.Revision });
     }
 
@@ -294,7 +297,20 @@ public sealed class GraphTools(EditorSession session)
         }
     }
 
-    private string Execute(IGraphEdit edit) => Describe(session.RequireDocument().Execute(edit, Author()));
+    private string Execute(IGraphEdit edit) => Describe(Write(document => document.Execute(edit, Author())));
+
+    /// <summary>Every agent write goes through here: refused while the Editor is asking the user or closing.</summary>
+    private T Write<T>(Func<GraphDocument, T> write)
+    {
+        try
+        {
+            return session.RunAgentEdit(write);
+        }
+        catch (EditorBusyException ex)
+        {
+            throw new McpException(ex.Message);
+        }
+    }
 
     private static string Describe(EditResult result)
     {

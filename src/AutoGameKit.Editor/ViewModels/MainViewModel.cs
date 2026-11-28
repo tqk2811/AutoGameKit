@@ -41,6 +41,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly Func<EditorSettings, Task> _applySettings;
     private long _shownRevision = -1;
     private (string? Module, string NodeId)? _runningNode;
+    private IDisposable? _closeBlock;
 
     [ObservableProperty]
     private GraphViewModel? _graph;
@@ -121,6 +122,8 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void NewProject()
     {
+        // Held until the project is replaced: an agent change after the answer would be lost silently.
+        using IDisposable block = _session.BlockAgentEdits();
         if (!ConfirmDiscard())
             return;
         string? folder = _dialogs.PickFolder("Choose an empty folder for the new project");
@@ -135,6 +138,7 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void OpenProject()
     {
+        using IDisposable block = _session.BlockAgentEdits();
         if (!ConfirmDiscard())
             return;
         string? folder = _dialogs.PickFolder("Open a project folder (containing project.json)");
@@ -161,9 +165,29 @@ public sealed partial class MainViewModel : ObservableObject
             }, "Save");
     }
 
-    /// <summary>False when the user cancelled; true when there was nothing to save or it was saved/discarded.</summary>
+    /// <summary>
+    /// Before the Editor closes: asks to save like <see cref="ConfirmDiscard"/> and, when not cancelled, keeps agent
+    /// changes refused for good so none lands after the answer.
+    /// </summary>
+    public bool ConfirmClose()
+    {
+        IDisposable block = _session.BlockAgentEdits();
+        if (ConfirmDiscard())
+        {
+            _closeBlock ??= block;
+            return true;
+        }
+        block.Dispose();
+        return false;
+    }
+
+    /// <summary>
+    /// False when the user cancelled; true when there was nothing to save or it was saved/discarded. Agent changes
+    /// are refused while the user is asked; callers about to replace the project hold the block until then.
+    /// </summary>
     public bool ConfirmDiscard()
     {
+        using IDisposable block = _session.BlockAgentEdits();
         if (_session.Document is not { IsDirty: true } document)
             return true;
         bool? answer = _dialogs.AskYesNoCancel("Unsaved changes", $"Save the changes of '{document.Current.Project.Name}'?");
