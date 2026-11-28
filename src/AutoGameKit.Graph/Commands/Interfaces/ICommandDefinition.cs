@@ -1,6 +1,7 @@
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
 using AutoGameKit.Graph.Models;
+using AutoGameKit.Graph.Validation.Models;
 
 namespace AutoGameKit.Graph.Commands.Interfaces;
 
@@ -36,7 +37,12 @@ public interface ICommandDefinition
     /// Outgoing branches of <paramref name="node"/>. Most commands return a fixed list; some depend on
     /// the node (a module call has the outputs of the called module). Returns null when they cannot
     /// be known yet (for example the called module does not exist); the validator then skips branch
-    /// checks for the node.
+    /// checks for the node and the command reports the cause through <see cref="Validate"/>.
     /// </summary>
     IReadOnlyList<BranchDefinition>? GetBranches(GraphNode node, ProjectModel project);
+
+    /// <summary>
+    /// Command-specific checks, run after the generic ones (parameter kinds, branches, required values).
+    /// </summary>
+    IEnumerable<GraphIssue> Validate(NodeValidationContext context) => [];
 }

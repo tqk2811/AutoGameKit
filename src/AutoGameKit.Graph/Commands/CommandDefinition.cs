@@ -2,6 +2,7 @@ using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Interfaces;
 using AutoGameKit.Graph.Commands.Models;
 using AutoGameKit.Graph.Models;
+using AutoGameKit.Graph.Validation.Models;
 
 namespace AutoGameKit.Graph.Commands;
 
@@ -29,6 +30,8 @@ public abstract class CommandDefinition : ICommandDefinition
     protected virtual IReadOnlyList<BranchDefinition> Branches => [];
 
     public virtual IReadOnlyList<BranchDefinition>? GetBranches(GraphNode node, ProjectModel project) => Branches;
+
+    public virtual IEnumerable<GraphIssue> Validate(NodeValidationContext context) => [];
 
     public override string ToString() => TypeId;
 }
