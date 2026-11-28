@@ -1,6 +1,7 @@
 using AutoGameKit.Graph.Commands;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
+using AutoGameKit.Graph.Helpers;
 
 namespace AutoGameKit.Graph.Tests.Fakes;
 
@@ -18,9 +19,9 @@ public sealed class FindImageTestCommand : CommandDefinition
     [
         new() { Name = "template", DisplayName = "Ảnh mẫu", Kind = ParameterKind.Template, Required = true },
         new() { Name = "region", DisplayName = "Vùng", Kind = ParameterKind.Region },
-        new() { Name = "threshold", DisplayName = "Ngưỡng", Kind = ParameterKind.Number, Default = 0.9 },
+        new() { Name = "threshold", DisplayName = "Ngưỡng", Kind = ParameterKind.Number, Default = JsonValues.From(0.9) },
         new() { Name = "mode", DisplayName = "Chế độ", Kind = ParameterKind.Enum, EnumValues = ["fast", "exact"] },
-        new() { Name = "timeoutMs", DisplayName = "Hết giờ", Kind = ParameterKind.Duration, Default = 5000 },
+        new() { Name = "timeoutMs", DisplayName = "Hết giờ", Kind = ParameterKind.Duration, Default = JsonValues.From(5000) },
         new() { Name = "retries", DisplayName = "Thử lại", Kind = ParameterKind.Integer },
         new() { Name = "grayscale", DisplayName = "Ảnh xám", Kind = ParameterKind.Boolean },
     ];

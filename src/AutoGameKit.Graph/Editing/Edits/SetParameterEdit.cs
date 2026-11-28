@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using AutoGameKit.Graph.Editing.Models;
 using AutoGameKit.Graph.Models;
 
@@ -10,37 +10,23 @@ public sealed class SetParameterEdit : GraphEdit
     private readonly string? _module;
     private readonly string _nodeId;
     private readonly string _name;
-    private readonly JsonNode? _value;
-    private bool _hadOld;
-    private JsonNode? _old;
+    private readonly JsonElement? _value;
 
-    public SetParameterEdit(string? module, string nodeId, string name, JsonNode? value)
+    public SetParameterEdit(string? module, string nodeId, string name, JsonElement? value)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         _module = module;
         _nodeId = nodeId;
         _name = name;
-        _value = value?.DeepClone();
+        // Detached copy: the caller's JsonDocument may be disposed after the call.
+        _value = value?.Clone();
     }
 
     public override string Description => $"Set parameter '{_name}' of node '{_nodeId}' in {DescribeScope(_module)}";
 
-    public override void Apply(GraphEditContext context)
-    {
-        GraphNode node = GetNode(GetGraph(context, _module), _nodeId, _module);
-        _hadOld = node.Parameters.TryGetValue(_name, out _old);
-        if (_value is null)
-            node.Parameters.Remove(_name);
-        else
-            node.Parameters[_name] = _value.DeepClone();
-    }
-
-    public override void Revert(GraphEditContext context)
-    {
-        GraphNode node = GetNode(GetGraph(context, _module), _nodeId, _module);
-        if (_hadOld)
-            node.Parameters[_name] = _old;
-        else
-            node.Parameters.Remove(_name);
-    }
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
+        => UpdateNode(project, _module, _nodeId, x => x with
+        {
+            Parameters = _value is JsonElement value ? x.Parameters.SetItem(_name, value) : x.Parameters.Remove(_name),
+        });
 }

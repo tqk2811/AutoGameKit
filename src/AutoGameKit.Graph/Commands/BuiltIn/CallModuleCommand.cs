@@ -1,4 +1,3 @@
-using System.Text.Json.Nodes;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
 using AutoGameKit.Graph.Models;
@@ -44,12 +43,7 @@ public sealed class CallModuleCommand : CommandDefinition
     public override IReadOnlyList<ParameterDefinition> Parameters => _parameters;
 
     /// <summary>Module name set on the node, or null.</summary>
-    public static string? GetModuleName(GraphNode node)
-        => node.Parameters.TryGetValue(ModuleParameter, out JsonNode? value)
-            && value is JsonValue jsonValue
-            && jsonValue.TryGetValue(out string? name)
-            ? name
-            : null;
+    public static string? GetModuleName(GraphNode node) => node.GetString(ModuleParameter);
 
     public override IReadOnlyList<BranchDefinition>? GetBranches(GraphNode node, ProjectModel project)
     {

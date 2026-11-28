@@ -1,5 +1,6 @@
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using AutoGameKit.Graph.Editing.Models;
+using AutoGameKit.Graph.Models;
 
 namespace AutoGameKit.Graph.Editing.Edits;
 
@@ -7,33 +8,20 @@ namespace AutoGameKit.Graph.Editing.Edits;
 public sealed class SetSettingEdit : GraphEdit
 {
     private readonly string _key;
-    private readonly JsonNode? _value;
-    private bool _hadOld;
-    private JsonNode? _old;
+    private readonly JsonElement? _value;
 
-    public SetSettingEdit(string key, JsonNode? value)
+    public SetSettingEdit(string key, JsonElement? value)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         _key = key;
-        _value = value?.DeepClone();
+        _value = value?.Clone();
     }
 
     public override string Description => $"Set project setting '{_key}'";
 
-    public override void Apply(GraphEditContext context)
-    {
-        _hadOld = context.Project.Settings.TryGetValue(_key, out _old);
-        if (_value is null)
-            context.Project.Settings.Remove(_key);
-        else
-            context.Project.Settings[_key] = _value.DeepClone();
-    }
-
-    public override void Revert(GraphEditContext context)
-    {
-        if (_hadOld)
-            context.Project.Settings[_key] = _old;
-        else
-            context.Project.Settings.Remove(_key);
-    }
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
+        => project with
+        {
+            Settings = _value is JsonElement value ? project.Settings.SetItem(_key, value) : project.Settings.Remove(_key),
+        };
 }

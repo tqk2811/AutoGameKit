@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using AutoGameKit.Graph.Commands.Enums;
 
 namespace AutoGameKit.Graph.Commands.Models;
@@ -17,7 +17,7 @@ public sealed record ParameterDefinition
     public bool Required { get; init; }
 
     /// <summary>Value used when the node does not set the parameter. Must match <see cref="Kind"/>.</summary>
-    public JsonNode? Default { get; init; }
+    public JsonElement? Default { get; init; }
 
     /// <summary>Allowed values when <see cref="Kind"/> is <see cref="ParameterKind.Enum"/>.</summary>
     public IReadOnlyList<string>? EnumValues { get; init; }

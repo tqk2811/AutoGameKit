@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using AutoGameKit.Graph.Editing.Models;
 using AutoGameKit.Graph.Models;
 
@@ -9,43 +10,26 @@ namespace AutoGameKit.Graph.Editing.Edits;
 /// </summary>
 public sealed class SetVariableEdit(string? module, string name, VariableDefinition? variable) : GraphEdit
 {
-    private readonly VariableDefinition? _variable = variable?.DeepCopy();
-    private int _index = -1;
-    private VariableDefinition? _old;
-
-    public override string Description => _variable is null
+    public override string Description => variable is null
         ? $"Remove variable '{name}' from {DescribeScope(module)}"
         : $"Set variable '{name}' of {DescribeScope(module)}";
 
-    public override void Apply(GraphEditContext context)
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
     {
-        List<VariableDefinition> variables = GetVariables(context, module);
-        _index = variables.FindIndex(x => x.Name == name);
-        _old = _index >= 0 ? variables[_index] : null;
-        if (_variable is null)
+        ImmutableArray<VariableDefinition> variables = GetVariables(project, module);
+        int index = -1;
+        for (int i = 0; i < variables.Length && index < 0; i++)
         {
-            if (_index < 0)
-                throw new GraphEditException($"Variable '{name}' does not exist in {DescribeScope(module)}.");
-            variables.RemoveAt(_index);
+            if (variables[i].Name == name)
+                index = i;
         }
-        else if (_index >= 0)
-        {
-            variables[_index] = _variable.DeepCopy();
-        }
-        else
-        {
-            variables.Add(_variable.DeepCopy());
-        }
-    }
 
-    public override void Revert(GraphEditContext context)
-    {
-        List<VariableDefinition> variables = GetVariables(context, module);
-        if (_old is null)
-            variables.RemoveAt(variables.FindLastIndex(x => x.Name == _variable!.Name));
-        else if (_variable is null)
-            variables.Insert(_index, _old);
-        else
-            variables[_index] = _old;
+        if (variable is null)
+        {
+            if (index < 0)
+                throw new GraphEditException($"Variable '{name}' does not exist in {DescribeScope(module)}.");
+            return WithVariables(project, module, variables.RemoveAt(index));
+        }
+        return WithVariables(project, module, index >= 0 ? variables.SetItem(index, variable) : variables.Add(variable));
     }
 }

@@ -1,4 +1,5 @@
-using System.Text.Json.Nodes;
+using System.Collections.Immutable;
+using System.Text.Json;
 using AutoGameKit.Graph.Enums;
 
 namespace AutoGameKit.Graph.Models;
@@ -13,9 +14,14 @@ public sealed record VariableDefinition
 
     public VariableType Type { get; init; }
 
-    public JsonNode? Default { get; init; }
+    public JsonElement? Default { get; init; }
 
     public string? Description { get; init; }
 
-    public VariableDefinition DeepCopy() => this with { Default = Default?.DeepClone() };
+    /// <summary>Unknown JSON properties of the file, kept so a save does not drop them.</summary>
+    public ImmutableSortedDictionary<string, JsonElement> ExtensionData
+    {
+        get;
+        init => field = ModelDefaults.Normalize(value);
+    } = ModelDefaults.EmptyJsonMap;
 }

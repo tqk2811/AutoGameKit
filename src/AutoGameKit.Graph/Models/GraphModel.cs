@@ -1,25 +1,41 @@
-using System.Text.Json.Serialization;
+using System.Collections.Immutable;
+using System.Text.Json;
 
 namespace AutoGameKit.Graph.Models;
 
-/// <summary>Nodes and edges of one graph (the project graph or the graph of one module).</summary>
-public sealed class GraphModel
+/// <summary>Nodes and edges of one graph (the project graph or the graph of one module). Immutable.</summary>
+public sealed record GraphModel
 {
-    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
-    public List<GraphNode> Nodes { get; } = [];
+    public static GraphModel Empty { get; } = new();
 
-    [JsonObjectCreationHandling(JsonObjectCreationHandling.Populate)]
-    public List<GraphEdge> Edges { get; } = [];
+    public ImmutableArray<GraphNode> Nodes { get; init; } = [];
 
-    public GraphNode? FindNode(string id) => Nodes.Find(x => x.Id == id);
+    public ImmutableArray<GraphEdge> Edges { get; init; } = [];
 
-    public GraphEdge? FindEdge(string from, string branch) => Edges.Find(x => x.From == from && x.Branch == branch);
-
-    public GraphModel Clone()
+    /// <summary>Unknown JSON properties of the file, kept so a save does not drop them.</summary>
+    public ImmutableSortedDictionary<string, JsonElement> ExtensionData
     {
-        GraphModel clone = new();
-        clone.Nodes.AddRange(Nodes.Select(x => x.Clone()));
-        clone.Edges.AddRange(Edges);
-        return clone;
+        get;
+        init => field = ModelDefaults.Normalize(value);
+    } = ModelDefaults.EmptyJsonMap;
+
+    public GraphNode? FindNode(string id)
+    {
+        foreach (GraphNode node in Nodes)
+        {
+            if (node.Id == id)
+                return node;
+        }
+        return null;
+    }
+
+    public GraphEdge? FindEdge(string from, string branch)
+    {
+        foreach (GraphEdge edge in Edges)
+        {
+            if (edge.From == from && edge.Branch == branch)
+                return edge;
+        }
+        return null;
     }
 }

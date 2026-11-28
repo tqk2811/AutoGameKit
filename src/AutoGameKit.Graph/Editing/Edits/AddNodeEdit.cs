@@ -4,8 +4,8 @@ using AutoGameKit.Graph.Models;
 namespace AutoGameKit.Graph.Editing.Edits;
 
 /// <summary>
-/// Adds a node. An empty <see cref="GraphNode.Id"/> gets a fresh id (<c>n1</c>, <c>n2</c>...) on the
-/// first apply, kept for redo; read it back from <see cref="NodeId"/>.
+/// Adds a node. An empty <see cref="GraphNode.Id"/> gets a fresh id (<c>n1</c>, <c>n2</c>...);
+/// the id is reported in <see cref="GraphEditContext.AddedNodes"/> (and <c>EditResult.AddedNodes</c>).
 /// </summary>
 public sealed class AddNodeEdit : GraphEdit
 {
@@ -15,27 +15,22 @@ public sealed class AddNodeEdit : GraphEdit
     /// <param name="module">Module holding the node; null for the project graph.</param>
     public AddNodeEdit(string? module, GraphNode node)
     {
-        ArgumentNullException.ThrowIfNull(node);
         _module = module;
-        _node = node.Clone();
+        _node = node ?? throw new ArgumentNullException(nameof(node));
     }
 
-    public string NodeId => _node.Id;
+    public override string Description
+        => $"Add node{(string.IsNullOrEmpty(_node.Id) ? "" : $" '{_node.Id}'")} ({_node.Type}) to {DescribeScope(_module)}";
 
-    public override string Description => $"Add node '{_node.Id}' ({_node.Type}) to {DescribeScope(_module)}";
-
-    public override void Apply(GraphEditContext context)
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
     {
-        GraphModel graph = GetGraph(context, _module);
-        if (string.IsNullOrEmpty(_node.Id))
-            _node.Id = NewNodeId(graph);
-        if (graph.FindNode(_node.Id) is not null)
-            throw new GraphEditException($"Node '{_node.Id}' already exists in {DescribeScope(_module)}.");
-        graph.Nodes.Add(_node.Clone());
+        GraphModel graph = GetGraph(project, _module);
+        GraphNode node = string.IsNullOrEmpty(_node.Id) ? _node with { Id = NewNodeId(graph) } : _node;
+        if (graph.FindNode(node.Id) is not null)
+            throw new GraphEditException($"Node '{node.Id}' already exists in {DescribeScope(_module)}.");
+        context.ReportAddedNode(_module, node.Id);
+        return project.WithGraph(_module, graph with { Nodes = graph.Nodes.Add(node) });
     }
-
-    public override void Revert(GraphEditContext context)
-        => GetGraph(context, _module).Nodes.RemoveAll(x => x.Id == _node.Id);
 
     private static string NewNodeId(GraphModel graph)
     {

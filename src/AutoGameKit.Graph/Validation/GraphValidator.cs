@@ -1,4 +1,5 @@
-using System.Text.Json.Nodes;
+using System.Collections.Immutable;
+using System.Text.Json;
 using AutoGameKit.Graph.Commands;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Interfaces;
@@ -35,7 +36,9 @@ public sealed class GraphValidator
 
     public CommandRegistry Registry => _registry;
 
-    public ValidationReport Validate(ProjectModel project)
+    /// <param name="project">The project to check.</param>
+    /// <param name="previous">Report of an earlier state of the same project, reused where possible.</param>
+    public ValidationReport Validate(ProjectModel project, ValidationReport? previous = null)
     {
         ArgumentNullException.ThrowIfNull(project);
         List<GraphIssue> issues = [];
@@ -43,7 +46,7 @@ public sealed class GraphValidator
         CheckVariables(issues, null, project.Variables);
         new Pass(this, project, null, issues).Run();
 
-        foreach (ModuleModel module in project.Modules.Values.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+        foreach (ModuleModel module in project.Modules.Values)
         {
             if (!ModuleNames.IsValid(module.Name))
                 issues.Add(GraphIssue.Create(IssueCode.InvalidModuleName, $"'{module.Name}' cannot be used as a file name.", module.Name));
@@ -56,7 +59,7 @@ public sealed class GraphValidator
 
     private static void CheckOutputs(List<GraphIssue> issues, ModuleModel module)
     {
-        if (module.Outputs.Count == 0)
+        if (module.Outputs.IsEmpty)
             issues.Add(GraphIssue.Create(IssueCode.InvalidModuleOutputs, "The module declares no output.", module.Name));
         foreach (IGrouping<string, string> group in module.Outputs.GroupBy(x => x, StringComparer.Ordinal))
         {
@@ -69,7 +72,7 @@ public sealed class GraphValidator
         }
     }
 
-    private static void CheckVariables(List<GraphIssue> issues, string? module, List<VariableDefinition> variables)
+    private static void CheckVariables(List<GraphIssue> issues, string? module, ImmutableArray<VariableDefinition> variables)
     {
         HashSet<string> seen = new(StringComparer.Ordinal);
         foreach (VariableDefinition variable in variables)
@@ -78,8 +81,8 @@ public sealed class GraphValidator
                 issues.Add(GraphIssue.Create(IssueCode.InvalidVariable, $"'{variable.Name}' is not a valid variable name.", module, parameter: variable.Name));
             else if (!seen.Add(variable.Name))
                 issues.Add(GraphIssue.Create(IssueCode.InvalidVariable, $"Variable '{variable.Name}' is declared twice.", module, parameter: variable.Name));
-            if (variable.Default is not null
-                && ParameterValues.Check(ParameterValues.ToParameterKind(variable.Type), variable.Default) is string error)
+            if (variable.Default is JsonElement value
+                && ParameterValues.Check(ParameterValues.ToParameterKind(variable.Type), value) is string error)
             {
                 issues.Add(GraphIssue.Create(IssueCode.InvalidVariable, $"Default of '{variable.Name}': {error}.", module, parameter: variable.Name));
             }
@@ -163,8 +166,7 @@ public sealed class GraphValidator
         {
             foreach (ParameterDefinition parameter in definition.Parameters)
             {
-                node.Parameters.TryGetValue(parameter.Name, out JsonNode? value);
-                if (value is null)
+                if (!node.Parameters.TryGetValue(parameter.Name, out JsonElement value) || value.ValueKind == JsonValueKind.Null)
                 {
                     if (parameter.Required && parameter.Default is null)
                         Add(IssueCode.MissingParameter, $"Required parameter '{parameter.Name}' has no value.", node.Id, parameter: parameter.Name);
@@ -175,7 +177,7 @@ public sealed class GraphValidator
                     Add(IssueCode.InvalidParameterValue, $"Parameter '{parameter.Name}': {error}.", node.Id, parameter: parameter.Name);
                     continue;
                 }
-                if (value is JsonValue jsonValue && jsonValue.TryGetValue(out string? text))
+                if (value.ValueKind == JsonValueKind.String && value.GetString() is string text)
                     CheckReference(node, parameter, text);
             }
 

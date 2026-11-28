@@ -1,4 +1,3 @@
-using System.Text.Json.Nodes;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
 using AutoGameKit.Graph.Validation.Enums;
@@ -40,13 +39,8 @@ public sealed class ReturnCommand : CommandDefinition
 
     public override IEnumerable<GraphIssue> Validate(NodeValidationContext context)
     {
-        if (context.Module is null
-            || !context.Node.Parameters.TryGetValue(ResultParameter, out JsonNode? value)
-            || value is not JsonValue jsonValue
-            || !jsonValue.TryGetValue(out string? result))
-        {
+        if (context.Module is null || context.Node.GetString(ResultParameter) is not string result)
             yield break;
-        }
         if (!context.Module.Outputs.Contains(result, StringComparer.Ordinal))
         {
             yield return context.CreateIssue(IssueCode.ReturnResultNotDeclared,

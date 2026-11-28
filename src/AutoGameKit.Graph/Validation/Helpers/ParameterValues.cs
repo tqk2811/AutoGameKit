@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
@@ -32,10 +31,10 @@ public static partial class ParameterValues
     /// Returns why <paramref name="value"/> does not fit <paramref name="definition"/>, or null when it
     /// fits. A null value means "not set" and is checked elsewhere.
     /// </summary>
-    public static string? Check(ParameterDefinition definition, JsonNode value)
+    public static string? Check(ParameterDefinition definition, JsonElement value)
         => Check(definition.Kind, value, definition.EnumValues);
 
-    public static string? Check(ParameterKind kind, JsonNode value, IReadOnlyList<string>? enumValues = null)
+    public static string? Check(ParameterKind kind, JsonElement value, IReadOnlyList<string>? enumValues = null)
     {
         switch (kind)
         {
@@ -52,9 +51,9 @@ public static partial class ParameterValues
             case ParameterKind.Duration:
                 return IsInteger(value, out double ms) && ms >= 0 ? null : "expected a non-negative integer (milliseconds)";
             case ParameterKind.Number:
-                return value.GetValueKind() == JsonValueKind.Number ? null : "expected a number";
+                return value.ValueKind == JsonValueKind.Number ? null : "expected a number";
             case ParameterKind.Boolean:
-                return value.GetValueKind() is JsonValueKind.True or JsonValueKind.False ? null : "expected true or false";
+                return value.ValueKind is JsonValueKind.True or JsonValueKind.False ? null : "expected true or false";
             case ParameterKind.Enum:
                 return TryGetString(value, out string? item) && enumValues is not null && enumValues.Contains(item, StringComparer.Ordinal)
                     ? null
@@ -63,8 +62,8 @@ public static partial class ParameterValues
                 return HasIntegers(value, "x", "y") ? null : "expected {\"x\", \"y\"} integers";
             case ParameterKind.Region:
                 return HasIntegers(value, "x", "y", "width", "height")
-                    && IsInteger(value["width"]!, out double width) && width > 0
-                    && IsInteger(value["height"]!, out double height) && height > 0
+                    && IsInteger(value.GetProperty("width"), out double width) && width > 0
+                    && IsInteger(value.GetProperty("height"), out double height) && height > 0
                     ? null
                     : "expected {\"x\", \"y\", \"width\", \"height\"} integers with positive size";
             default:
@@ -72,22 +71,22 @@ public static partial class ParameterValues
         }
     }
 
-    private static bool TryGetString(JsonNode value, out string? text)
+    private static bool TryGetString(JsonElement value, out string? text)
     {
-        text = null;
-        return value.GetValueKind() == JsonValueKind.String && value.AsValue().TryGetValue(out text);
+        text = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        return text is not null;
     }
 
-    private static bool IsInteger(JsonNode value, out double number)
+    private static bool IsInteger(JsonElement value, out double number)
     {
         number = 0;
-        // Through the JSON text: TryGetValue<double> fails for values created from int/long in code.
-        return value.GetValueKind() == JsonValueKind.Number
-            && double.TryParse(value.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number)
+        return value.ValueKind == JsonValueKind.Number
+            && double.TryParse(value.GetRawText(), NumberStyles.Float, CultureInfo.InvariantCulture, out number)
             && Math.Floor(number) == number
             && Math.Abs(number) <= long.MaxValue;
     }
 
-    private static bool HasIntegers(JsonNode value, params string[] names)
-        => value is JsonObject obj && names.All(x => obj[x] is JsonNode item && IsInteger(item, out _));
+    private static bool HasIntegers(JsonElement value, params string[] names)
+        => value.ValueKind == JsonValueKind.Object
+            && names.All(x => value.TryGetProperty(x, out JsonElement item) && IsInteger(item, out _));
 }

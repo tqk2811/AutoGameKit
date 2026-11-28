@@ -9,15 +9,11 @@ namespace AutoGameKit.Graph.Editing.Edits;
 /// </summary>
 public sealed class RemoveModuleEdit(string name) : GraphEdit
 {
-    private ModuleModel? _removed;
-
     public override string Description => $"Remove module '{name}'";
 
-    public override void Apply(GraphEditContext context)
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
     {
-        _removed = GetModule(context, name);
-        context.Project.Modules.Remove(name);
+        ModuleModel module = GetModule(project, name);
+        return project with { Modules = project.Modules.Remove(module.Name) };
     }
-
-    public override void Revert(GraphEditContext context) => context.Project.Modules[_removed!.Name] = _removed;
 }

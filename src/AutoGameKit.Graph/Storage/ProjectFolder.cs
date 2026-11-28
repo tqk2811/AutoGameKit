@@ -64,6 +64,7 @@ public sealed class ProjectFolder
         if (!Directory.Exists(ModulesDirectory))
             return project;
 
+        Dictionary<string, ModuleModel> modules = new(StringComparer.OrdinalIgnoreCase);
         foreach (string path in Directory.EnumerateFiles(ModulesDirectory, "*" + ModuleFileExtension).Order(StringComparer.Ordinal))
         {
             ModuleModel module = GraphJson.DeserializeModule(File.ReadAllText(path, _utf8NoBom), path);
@@ -71,11 +72,11 @@ public sealed class ProjectFolder
             if (!string.Equals(module.Name, fileStem, StringComparison.OrdinalIgnoreCase))
                 throw new GraphFormatException($"Module name '{module.Name}' does not match the file name.", path);
             // File name wins on case differences so the next save does not rename the file.
-            module.Name = fileStem;
-            if (!project.Modules.TryAdd(module.Name, module))
+            module = module with { Name = fileStem };
+            if (!modules.TryAdd(module.Name, module))
                 throw new GraphFormatException($"Duplicate module '{module.Name}'.", path);
         }
-        return project;
+        return project with { Modules = ProjectModel.CreateModules(modules.Values) };
     }
 
     /// <summary>

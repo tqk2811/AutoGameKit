@@ -1,8 +1,8 @@
-using System.Text.Json.Nodes;
 using AutoGameKit.Graph.Helpers;
 using AutoGameKit.Graph.Models;
 using AutoGameKit.Graph.Storage;
 using AutoGameKit.Graph.Tests.Fakes;
+using static AutoGameKit.Graph.Tests.Fakes.SampleProjects;
 
 namespace AutoGameKit.Graph.Tests;
 
@@ -12,7 +12,7 @@ public class StorageTests
     public void Folder_SaveThenLoad_RoundTripsEverything()
     {
         using TempDirectory temp = new();
-        ProjectModel project = SampleProjects.DailyGift();
+        ProjectModel project = DailyGift();
         ProjectFolder folder = new(temp.Path);
 
         folder.Save(project);
@@ -23,17 +23,17 @@ public class StorageTests
         foreach (ModuleModel module in project.Modules.Values)
             Assert.Equal(GraphJson.SerializeModule(module), GraphJson.SerializeModule(loaded.Modules[module.Name]));
 
-        GraphNode find = loaded.Modules["Nhận quà"].Graph.FindNode("find")!;
-        Assert.Equal("assets/gift.png", find.Parameters["template"]!.GetValue<string>());
+        GraphNode find = loaded.Modules[GiftModule].Graph.FindNode("find")!;
+        Assert.Equal("assets/gift.png", find.GetString("template"));
         Assert.Equal(new NodePosition(120, 40.5), find.Position);
-        Assert.Equal(100, find.Parameters["region"]!["width"]!.GetValue<int>());
+        Assert.Equal(100, find.Parameters["region"].GetProperty("width").GetInt32());
     }
 
     [Fact]
     public void Folder_Save_CreatesLayoutAndGitIgnore()
     {
         using TempDirectory temp = new();
-        new ProjectFolder(temp.Path).Save(SampleProjects.DailyGift());
+        new ProjectFolder(temp.Path).Save(DailyGift());
 
         Assert.True(File.Exists(Path.Combine(temp.Path, "project.json")));
         Assert.True(File.Exists(Path.Combine(temp.Path, "modules", "Nhận quà.json")));
@@ -48,7 +48,7 @@ public class StorageTests
         using TempDirectory temp = new();
         File.WriteAllText(Path.Combine(temp.Path, ".gitignore"), "custom\n");
 
-        new ProjectFolder(temp.Path).Save(SampleProjects.DailyGift());
+        new ProjectFolder(temp.Path).Save(DailyGift());
 
         Assert.Equal("custom\n", File.ReadAllText(Path.Combine(temp.Path, ".gitignore")));
     }
@@ -58,11 +58,10 @@ public class StorageTests
     {
         using TempDirectory temp = new();
         ProjectFolder folder = new(temp.Path);
-        ProjectModel project = SampleProjects.DailyGift();
+        ProjectModel project = DailyGift();
         folder.Save(project);
 
-        project.Modules.Remove("Đăng nhập");
-        folder.Save(project);
+        folder.Save(project with { Modules = project.Modules.Remove(LoginModule) });
 
         Assert.False(File.Exists(Path.Combine(temp.Path, "modules", "Đăng nhập.json")));
         Assert.Single(folder.Load().Modules);
@@ -73,14 +72,13 @@ public class StorageTests
     {
         using TempDirectory temp = new();
         ProjectFolder folder = new(temp.Path);
-        ProjectModel project = SampleProjects.DailyGift();
+        ProjectModel project = DailyGift();
         folder.Save(project);
         string path = Path.Combine(temp.Path, "modules", "Đăng nhập.json");
         DateTime old = new(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         File.SetLastWriteTimeUtc(path, old);
 
-        project.Modules["Nhận quà"].Description = "changed";
-        folder.Save(project);
+        folder.Save(project.EditModule(GiftModule, m => m with { Description = "changed" }));
 
         Assert.Equal(old, File.GetLastWriteTimeUtc(path));
     }
@@ -88,13 +86,16 @@ public class StorageTests
     [Fact]
     public void Json_IsStable_SortedIndentedLfAndReadable()
     {
-        ProjectModel a = SampleProjects.DailyGift();
-        ProjectModel b = SampleProjects.DailyGift();
+        ProjectModel a = DailyGift();
+        ProjectModel b = DailyGift();
         // Same content inserted in another order must give the same bytes.
-        b.Settings.Clear();
-        b.Settings["zeta"] = 1;
-        b.Settings["resolution"] = JsonNode.Parse("""{"width":1280,"height":720}""");
-        a.Settings["zeta"] = 1;
+        a = a with { Settings = a.Settings.Add("zeta", JsonValues.From(1)) };
+        b = b with
+        {
+            Settings = ModelDefaultsForTests.EmptyMap
+                .Add("zeta", JsonValues.From(1))
+                .Add("resolution", JsonValues.Parse("""{"width":1280,"height":720}""")),
+        };
 
         string json = GraphJson.SerializeProject(a);
 
@@ -109,10 +110,14 @@ public class StorageTests
     [Fact]
     public void Json_Module_ShortExample()
     {
-        ModuleModel module = ModuleModel.Create("Login");
-        module.Graph.Nodes.Add(SampleProjects.Node("in", "flow.entry"));
-        module.Graph.Nodes.Add(SampleProjects.Node("ok", "flow.return", ("result", "success")));
-        module.Graph.Edges.Add(SampleProjects.Edge("in", "next", "ok"));
+        ModuleModel module = ModuleModel.Create("Login") with
+        {
+            Graph = new GraphModel
+            {
+                Nodes = [Node("in", "flow.entry"), Node("ok", "flow.return", ("result", "success"))],
+                Edges = [Edge("in", "next", "ok")],
+            },
+        };
 
         string json = GraphJson.SerializeModule(module);
 
@@ -163,6 +168,57 @@ public class StorageTests
             json);
     }
 
+    [Fact]
+    public void Json_UnknownProperties_SurviveReadAndWrite()
+    {
+        // Written by a newer build or a plugin: every level has a property this build does not know.
+        const string module = """
+            {
+              "schemaVersion": 1,
+              "name": "Login",
+              "outputs": ["success"],
+              "variables": [{ "name": "v", "type": "string", "unit": "px" }],
+              "graph": {
+                "nodes": [{ "id": "in", "type": "flow.entry", "color": "#ff0000" }],
+                "edges": [{ "from": "in", "branch": "next", "to": "in", "bend": [1, 2] }],
+                "groups": [{ "name": "g" }]
+              },
+              "zAuthor": "plugin",
+              "aTags": ["x"]
+            }
+            """;
+
+        ModuleModel model = GraphJson.DeserializeModule(module);
+        string written = GraphJson.SerializeModule(model);
+        ModuleModel again = GraphJson.DeserializeModule(written);
+
+        Assert.Equal(written, GraphJson.SerializeModule(again));
+        Assert.Equal("plugin", model.ExtensionData["zAuthor"].GetString());
+        Assert.Equal("#ff0000", model.Graph.Nodes[0].ExtensionData["color"].GetString());
+        Assert.Equal(2, model.Graph.Edges[0].ExtensionData["bend"].GetArrayLength());
+        Assert.True(model.Graph.ExtensionData.ContainsKey("groups"));
+        Assert.Equal("px", model.Variables[0].ExtensionData["unit"].GetString());
+        Assert.Contains("\"zAuthor\": \"plugin\"", written);
+        // Unknown properties come after the known ones, sorted, so the output does not depend on the input order.
+        Assert.True(written.IndexOf("\"aTags\"", StringComparison.Ordinal) < written.IndexOf("\"zAuthor\"", StringComparison.Ordinal));
+        Assert.True(written.IndexOf("\"graph\"", StringComparison.Ordinal) < written.IndexOf("\"aTags\"", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Json_UnknownProjectProperty_SurvivesFolderRoundTrip()
+    {
+        using TempDirectory temp = new();
+        ProjectFolder folder = new(temp.Path);
+        folder.Save(DailyGift());
+        string path = Path.Combine(temp.Path, "project.json");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"name\": \"Demo game\",", "\"name\": \"Demo game\",\n  \"future\": 42,"));
+
+        folder.Save(folder.Load());
+
+        Assert.Equal(42, folder.Load().ExtensionData["future"].GetInt32());
+        Assert.Contains("\"future\": 42", File.ReadAllText(path));
+    }
+
     [Theory]
     [InlineData("""{"schemaVersion": 2, "name": "x"}""")]
     [InlineData("""{"schemaVersion": 0, "name": "x"}""")]
@@ -177,7 +233,7 @@ public class StorageTests
     {
         using TempDirectory temp = new();
         ProjectFolder folder = new(temp.Path);
-        folder.Save(SampleProjects.DailyGift());
+        folder.Save(DailyGift());
         File.WriteAllText(Path.Combine(temp.Path, "modules", "Other.json"),
             GraphJson.SerializeModule(ModuleModel.Create("Wrong")));
 

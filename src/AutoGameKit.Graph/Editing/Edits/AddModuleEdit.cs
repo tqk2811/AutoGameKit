@@ -1,4 +1,5 @@
 using AutoGameKit.Graph.Editing.Models;
+using AutoGameKit.Graph.Helpers;
 using AutoGameKit.Graph.Models;
 
 namespace AutoGameKit.Graph.Editing.Edits;
@@ -10,18 +11,17 @@ public sealed class AddModuleEdit : GraphEdit
 
     public AddModuleEdit(ModuleModel module)
     {
-        ArgumentNullException.ThrowIfNull(module);
-        _module = module.Clone();
+        _module = module ?? throw new ArgumentNullException(nameof(module));
     }
 
     public override string Description => $"Add module '{_module.Name}'";
 
-    public override void Apply(GraphEditContext context)
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
     {
-        if (context.Project.Modules.ContainsKey(_module.Name))
+        if (!ModuleNames.IsValid(_module.Name))
+            throw new GraphEditException($"'{_module.Name}' cannot be used as a module name (it is also a file name).");
+        if (project.Modules.ContainsKey(_module.Name))
             throw new GraphEditException($"Module '{_module.Name}' already exists.");
-        context.Project.Modules[_module.Name] = _module.Clone();
+        return project.WithModule(_module);
     }
-
-    public override void Revert(GraphEditContext context) => context.Project.Modules.Remove(_module.Name);
 }

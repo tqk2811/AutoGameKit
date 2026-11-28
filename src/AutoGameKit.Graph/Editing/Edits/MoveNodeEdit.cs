@@ -3,20 +3,24 @@ using AutoGameKit.Graph.Models;
 
 namespace AutoGameKit.Graph.Editing.Edits;
 
-/// <summary>Moves a node on the canvas.</summary>
+/// <summary>
+/// Moves a node on the canvas. <c>GraphDocument</c> may merge consecutive moves of the same node
+/// into one undo step (see <c>GraphDocumentOptions.MoveMergeWindow</c>).
+/// </summary>
 public sealed class MoveNodeEdit(string? module, string nodeId, NodePosition position) : GraphEdit
 {
-    private NodePosition _old;
+    public string? Module { get; } = module;
 
-    public override string Description => $"Move node '{nodeId}' in {DescribeScope(module)}";
+    public string NodeId { get; } = nodeId;
 
-    public override void Apply(GraphEditContext context)
-    {
-        GraphNode node = GetNode(GetGraph(context, module), nodeId, module);
-        _old = node.Position;
-        node.Position = position;
-    }
+    public NodePosition Position { get; } = position;
 
-    public override void Revert(GraphEditContext context)
-        => GetNode(GetGraph(context, module), nodeId, module).Position = _old;
+    public override string Description => $"Move node '{NodeId}' in {DescribeScope(Module)}";
+
+    public override ProjectModel Apply(ProjectModel project, GraphEditContext context)
+        => UpdateNode(project, Module, NodeId, x => x with { Position = Position });
+
+    /// <summary>True when both edits move the same node.</summary>
+    public bool IsSameNode(MoveNodeEdit other)
+        => string.Equals(Module, other.Module, StringComparison.OrdinalIgnoreCase) && NodeId == other.NodeId;
 }

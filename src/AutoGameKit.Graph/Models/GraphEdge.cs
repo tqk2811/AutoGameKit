@@ -1,3 +1,6 @@
+using System.Collections.Immutable;
+using System.Text.Json;
+
 namespace AutoGameKit.Graph.Models;
 
 /// <summary>
@@ -12,4 +15,11 @@ public sealed record GraphEdge
     public required string Branch { get; init; }
 
     public required string To { get; init; }
+
+    /// <summary>Unknown JSON properties of the file, kept so a save does not drop them.</summary>
+    public ImmutableSortedDictionary<string, JsonElement> ExtensionData
+    {
+        get;
+        init => field = ModelDefaults.Normalize(value);
+    } = ModelDefaults.EmptyJsonMap;
 }
