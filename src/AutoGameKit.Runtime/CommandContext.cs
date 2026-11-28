@@ -94,6 +94,20 @@ public sealed class CommandContext
 
     public Task DelayAsync(TimeSpan delay) => delay <= TimeSpan.Zero ? Task.CompletedTask : Task.Delay(delay, Time, CancellationToken);
 
+    /// <summary>
+    /// Maps a point picked on the project's design resolution (project setting <c>resolution</c>,
+    /// <c>{"width", "height"}</c>) to the device screen; unchanged when the project has no such setting.
+    /// </summary>
+    public async Task<Point> ScaleToScreenAsync(Point point)
+    {
+        if (_session.DesignResolution is not Size design)
+            return point;
+        Size screen = await Device.GetScreenSizeAsync(CancellationToken);
+        if (screen == design || screen.Width <= 0 || screen.Height <= 0)
+            return point;
+        return new Point((int)Math.Round(point.X * (double)screen.Width / design.Width), (int)Math.Round(point.Y * (double)screen.Height / design.Height));
+    }
+
     public bool HasParameter(string name) => Node.Parameters.ContainsKey(name);
 
     public string? GetString(string name)

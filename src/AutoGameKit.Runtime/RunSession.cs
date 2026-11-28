@@ -71,6 +71,7 @@ public sealed class RunSession
         Variables = new VariableScope(null, project.Project.Variables);
         Screens = BuildScreens(project.Project, Services.Vision);
         AiBudget = Services.AiLimiter.GetBudget(device.Info.Key);
+        DesignResolution = ReadResolution(project.Project);
         _logger = Services.LoggerFactory.CreateLogger($"AutoGameKit.Runtime.Session[{device.Info.Key}]");
         _progress = new ProgressMonitor(Services.TimeProvider);
     }
@@ -126,6 +127,9 @@ public sealed class RunSession
     internal IReadOnlyDictionary<string, ScreenDefinition> Screens { get; }
 
     internal IAiCallBudget AiBudget { get; }
+
+    /// <summary>Project setting <c>resolution</c>: the screen size points in the graph were picked on.</summary>
+    internal Size? DesignResolution { get; }
 
     /// <summary>A step is about to run: the Editor highlights it.</summary>
     public event EventHandler<StepEventArgs>? StepStarted;
@@ -285,6 +289,9 @@ public sealed class RunSession
             error = ex.Message;
             failure = StuckReason.CommandError;
         }
+        // The cached screen survives only commands that cannot change it (or let time pass).
+        if (!KeepsScreen(node))
+            screen.Invalidate();
         StepRecord record = new()
         {
             Sequence = Interlocked.Increment(ref _sequence),
@@ -404,6 +411,11 @@ public sealed class RunSession
         return await HandleStuckAsync(screen, StuckReason.UnconnectedBranch, node, branch,
             $"Branch '{branch}' of '{fromNodeId}' is not connected.", token);
     }
+
+    private static bool KeepsScreen(CompiledNode node)
+        => node.Definition.Group is CommandGroups.Recognition or CommandGroups.Data
+            || node.Node.Type is Commands.Control.IfCommand.Id or Commands.Control.LoopCommand.Id
+            || ExecutorRegistry.EngineCommands.Contains(node.Node.Type);
 
     private bool IsStuckBranch(CompiledNode node, string branch)
     {
@@ -636,6 +648,13 @@ public sealed class RunSession
             }
         }
     }
+
+    private static Size? ReadResolution(ProjectModel project)
+        => project.Settings.TryGetValue("resolution", out JsonElement value) && value.ValueKind == JsonValueKind.Object
+            && value.TryGetProperty("width", out JsonElement w) && w.TryGetInt32(out int width) && width > 0
+            && value.TryGetProperty("height", out JsonElement h) && h.TryGetInt32(out int height) && height > 0
+                ? new Size(width, height)
+                : null;
 
     private static Dictionary<string, ScreenDefinition> BuildScreens(ProjectModel project, VisionServices vision)
     {
