@@ -82,6 +82,36 @@ public class ActionCommandTests
     }
 
     [Fact]
+    public async Task TapResult_RescalesTheOffset_ButNotTheFoundPoint()
+    {
+        FakeMatcher matcher = new();
+        matcher.Show("btn.png", new Rectangle(50, 20, 10, 10));
+        FakeDevice device = new(screenSize: new Size(200, 100));
+        RuntimeServices services = new() { Vision = new VisionServices { Matcher = matcher } };
+        GraphModel main = Flow(
+            [
+                Node("in", "flow.entry"),
+                Node("find", "recognition.findImage", ("template", "btn.png"), ("variable", "hit")),
+                Node("tap", "action.tapResult", ("variable", "hit"), ("offsetX", 2), ("offsetY", -1)),
+                Node("ok", "flow.return", ("result", "success")),
+                Node("ko", "flow.return", ("result", "failure")),
+            ],
+            Edge("in", "next", "find"), Edge("find", "found", "tap"), Edge("find", "notFound", "ko"), Edge("tap", "next", "ok"), Edge("tap", "notFound", "ko"));
+        ProjectModel project = WithMain(main) with
+        {
+            Variables = [new VariableDefinition { Name = "hit" }],
+            Settings = Project(GraphModel.Empty).Settings.Add("resolution", JsonValues.Parse("""{"width":100,"height":50}""")),
+        };
+
+        RunResult result = await new RunSession(Compile(project), device, Catalog.Executors, services).RunAsync(Token);
+
+        Assert.Equal("done", result.Result);
+
+        // Center (55, 25) is already device pixels; the offset (2, -1) on 100x50 is (4, -2) on 200x100.
+        Assert.Equal(["tap 59,23"], device.Actions);
+    }
+
+    [Fact]
     public async Task Apps_OpenCheckClose()
     {
         FakeDevice device = new();
@@ -151,6 +181,54 @@ public class ActionCommandTests
         Assert.Equal(SessionState.Completed, moving.State);
         Assert.Equal(30, taps);
         Assert.Equal(SessionState.Stuck, frozen.State);
+    }
+
+    [Fact]
+    public async Task AskAi_WithoutAdvisor_DoesNotUseTheQuota()
+    {
+        AiCallLimiter limiter = new(callsPerHour: 1);
+        RuntimeServices services = new() { AiLimiter = limiter };
+        GraphNode ask = Node("ask", "ai.ask", ("question", "?"), ("choices", "yes"));
+
+        (RunResult result, RunSession session) = await NodeRunner.RunAsync([ask], ["yes", "failure"], services: services);
+
+        Assert.Equal("failure", result.Result);
+        Assert.Equal(1, limiter.GetBudget(session.DeviceKey).Remaining);
+    }
+
+    [Fact]
+    public async Task AskAi_AdvisorThatThrows_GivesTheCallBack()
+    {
+        AiCallLimiter limiter = new(callsPerHour: 1);
+        RuntimeServices services = new() { AiLimiter = limiter, AiAdvisor = new ThrowingAdvisor() };
+        GraphNode ask = Node("ask", "ai.ask", ("question", "?"), ("choices", "yes"));
+
+        (RunResult result, RunSession session) = await NodeRunner.RunAsync([ask], ["yes", "failure"], services: services);
+
+        Assert.Equal("failure", result.Result);
+        Assert.Contains(session.History.Snapshot(), x => x.NodeId == "ask" && x.Error == "model down");
+        Assert.Equal(1, limiter.GetBudget(session.DeviceKey).Remaining);
+    }
+
+    [Fact]
+    public void AiBudget_Refund_GivesBackTheNewestCall_AndIgnoresAnEmptyBudget()
+    {
+        AiCallLimiter limiter = new(callsPerHour: 2);
+        Interfaces.IAiCallBudget budget = limiter.GetBudget("a");
+
+        budget.Refund();
+        Assert.Equal(2, budget.Remaining);
+        Assert.True(budget.TryConsume());
+        Assert.True(budget.TryConsume());
+        budget.Refund();
+        Assert.Equal(1, budget.Remaining);
+        Assert.True(budget.TryConsume());
+        Assert.False(budget.TryConsume());
+    }
+
+    private sealed class ThrowingAdvisor : IAiAdvisor
+    {
+        public Task<AiAdvice> AskAsync(AiQuestion question, CancellationToken cancellationToken) => throw new InvalidOperationException("model down");
     }
 
     private sealed class RecordingAdvisor(AiAdvice advice) : IAiAdvisor

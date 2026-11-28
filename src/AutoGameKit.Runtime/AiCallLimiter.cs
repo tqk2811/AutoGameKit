@@ -33,7 +33,8 @@ public sealed class AiCallLimiter
 
     private sealed class DeviceBudget(AiCallLimiter owner) : IAiCallBudget
     {
-        private readonly Queue<DateTimeOffset> _calls = new();
+        // Oldest first; a refund removes the newest.
+        private readonly LinkedList<DateTimeOffset> _calls = new();
         private readonly Lock _sync = new();
 
         public int Remaining
@@ -55,16 +56,25 @@ public sealed class AiCallLimiter
                 Trim();
                 if (_calls.Count >= owner.CallsPerHour)
                     return false;
-                _calls.Enqueue(owner._time.GetUtcNow());
+                _calls.AddLast(owner._time.GetUtcNow());
                 return true;
+            }
+        }
+
+        public void Refund()
+        {
+            lock (_sync)
+            {
+                if (_calls.Count > 0)
+                    _calls.RemoveLast();
             }
         }
 
         private void Trim()
         {
             DateTimeOffset since = owner._time.GetUtcNow() - _window;
-            while (_calls.Count > 0 && _calls.Peek() <= since)
-                _calls.Dequeue();
+            while (_calls.First is { } first && first.Value <= since)
+                _calls.RemoveFirst();
         }
     }
 }

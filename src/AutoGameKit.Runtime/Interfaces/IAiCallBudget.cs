@@ -8,4 +8,10 @@ public interface IAiCallBudget
 
     /// <summary>Takes one call from the quota; false when it is used up (do not call AI then).</summary>
     bool TryConsume();
+
+    /// <summary>
+    /// Gives back the most recent call taken with <see cref="TryConsume"/>, when it never reached a model
+    /// (the advisor failed or was cancelled). Does nothing when no call is counted.
+    /// </summary>
+    void Refund();
 }

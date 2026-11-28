@@ -9,8 +9,13 @@ namespace AutoGameKit.Runtime.Commands.Actions;
 
 /// <summary>
 /// Taps the center of a find result stored in a variable (a match, a list of matches with <c>index</c>, a point
-/// or a region), shifted by <c>offsetX</c>/<c>offsetY</c>. Result coordinates are already device pixels (no rescaling).
+/// or a region), shifted by <c>offsetX</c>/<c>offsetY</c>. Result coordinates are already device pixels (no rescaling);
+/// the offsets are picked on the design resolution like any graph point and are rescaled to the device screen.
 /// Branches: <c>next</c>, <c>notFound</c> (variable empty or index out of range).
+/// <para>
+/// The variable holds what the find command saw WHEN IT RAN: if the screen changed since (an action, a wait),
+/// the result may be stale and the tap may miss. Find again right before tapping when the screen can move.
+/// </para>
 /// </summary>
 public sealed class TapResultCommand : ActionCommand
 {
@@ -48,7 +53,9 @@ public sealed class TapResultCommand : ActionCommand
         }
         if (RuntimeValues.ToPoint(value) is not Point point)
             return BranchIds.NotFound;
-        point.Offset((int)context.GetInteger(OffsetXParameter, 0), (int)context.GetInteger(OffsetYParameter, 0));
+        Point offset = new((int)context.GetInteger(OffsetXParameter, 0), (int)context.GetInteger(OffsetYParameter, 0));
+        if (offset != Point.Empty)
+            point.Offset(await context.ScaleToScreenAsync(offset));
         await context.Device.TapAsync(point, context.CancellationToken);
         return BranchIds.Next;
     }
