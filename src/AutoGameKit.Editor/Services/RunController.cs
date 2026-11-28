@@ -30,6 +30,8 @@ public sealed class RunController : IAsyncDisposable
 {
     public const int MaxLogEntries = 2000;
 
+    private static readonly TimeSpan DisposeTimeout = TimeSpan.FromSeconds(10);
+
     private readonly EditorSession _session;
     private readonly Func<EditorSettings> _settings;
     private readonly DeviceManager _devices;
@@ -112,21 +114,25 @@ public sealed class RunController : IAsyncDisposable
         string? directory = document.Folder?.RootPath;
 
         CancellationTokenSource cts;
+        // Stands for the run while it starts (a second start is refused, WaitAsync waits on it); completed when the
+        // start fails or, once started, when the real run ends.
+        TaskCompletionSource starting = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
         {
             if (_run is { IsCompleted: false })
                 throw new InvalidOperationException("A run is already in progress.");
             cts = _cts = new CancellationTokenSource();
-            // Placeholder that is never completed until the real run replaces it, so a second start is refused.
-            _run = new TaskCompletionSource().Task;
+            _run = starting.Task;
         }
 
         TemplateStore? templates = null;
         AgentResources? agent = null;
+        // Stop() / DisposeAsync() cancel the start too (opening the device, starting the AI handler).
+        using CancellationTokenSource startToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, cts.Token);
         try
         {
             AddLog("info", $"Opening {device}...");
-            IDevice opened = await _devices.OpenAsync(device, cancellationToken).ConfigureAwait(false);
+            IDevice opened = await _devices.OpenAsync(device, startToken.Token).ConfigureAwait(false);
             RuntimeServices services = new() { LoggerFactory = _loggerFactory };
             if (directory is not null)
             {
@@ -143,7 +149,7 @@ public sealed class RunController : IAsyncDisposable
                     },
                 };
             }
-            agent = await _agents.CreateAsync(_settings(), directory, cancellationToken).ConfigureAwait(false);
+            agent = await _agents.CreateAsync(_settings(), directory, startToken.Token).ConfigureAwait(false);
             if (agent is not null)
             {
                 services = services.WithAgentStuckHandler(agent.Handler);
@@ -169,6 +175,7 @@ public sealed class RunController : IAsyncDisposable
                     CancellationToken.None);
                 // After the run task completed, so IsRunning is already false for the listeners.
                 _run.ContinueWith(_ => RunningChanged?.Invoke(this, EventArgs.Empty), TaskScheduler.Default);
+                _run.ContinueWith(_ => starting.TrySetResult(), TaskScheduler.Default);
             }
             AddLog("info", module is null ? "Run started." : $"Run of module '{module}' started.");
             RunningChanged?.Invoke(this, EventArgs.Empty);
@@ -185,25 +192,22 @@ public sealed class RunController : IAsyncDisposable
                 _cts = null;
             }
             cts.Dispose();
-            AddLog("error", $"Cannot start: {ex.Message}");
+            starting.TrySetResult();
+            AddLog("error", ex is OperationCanceledException ? "Start cancelled." : $"Cannot start: {ex.Message}");
             throw;
         }
     }
 
-    /// <summary>Asks the run to stop; returns at once.</summary>
+    /// <summary>Asks the run (or the start in progress) to stop; returns at once.</summary>
     public void Stop()
     {
-        RunCoordinator? coordinator;
-        CancellationTokenSource? cts;
         lock (_sync)
         {
-            coordinator = _coordinator;
-            cts = _cts;
-            if (coordinator is null)
+            if (_cts is null)
                 return;
             AddLog("info", "Stop requested.");
-            coordinator.StopAll();
-            cts?.Cancel();
+            _coordinator?.StopAll();
+            _cts.Cancel();
         }
     }
 
@@ -218,8 +222,12 @@ public sealed class RunController : IAsyncDisposable
     {
         Stop();
         Task run = WaitAsync();
-        // A start still opening the device is not waited for: its placeholder task never completes.
-        await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        // Devices are only released once the run (or the start) really ended: never under a running command.
+        if (await Task.WhenAny(run, Task.Delay(DisposeTimeout)).ConfigureAwait(false) != run)
+        {
+            AddLog("warn", $"The run did not stop within {DisposeTimeout.TotalSeconds:0} s; its device is left open.");
+            return;
+        }
         await _devices.DisposeAsync().ConfigureAwait(false);
     }
 

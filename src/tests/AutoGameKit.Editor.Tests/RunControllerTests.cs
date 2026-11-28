@@ -59,6 +59,55 @@ public sealed class RunControllerTests
     }
 
     [Fact]
+    public async Task Stop_WhileOpeningTheDevice_CancelsTheStartAndEndsTheWait()
+    {
+        using EditorFixture fixture = new();
+        BlockingDeviceProvider provider = new();
+        await using RunController runs = new(fixture.Session, () => new EditorSettings(), [provider]);
+        try
+        {
+            Task start = runs.StartAsync(FakeDeviceProvider.Device, cancellationToken: TestContext.Current.CancellationToken);
+            await provider.OpenStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Task wait = runs.WaitAsync();
+            Assert.True(runs.IsRunning);
+
+            runs.Stop();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            await wait.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.False(runs.IsRunning);
+        }
+        finally
+        {
+            provider.Release();
+        }
+    }
+
+    [Fact]
+    public async Task Dispose_WhileOpeningTheDevice_CancelsTheStart()
+    {
+        using EditorFixture fixture = new();
+        BlockingDeviceProvider provider = new();
+        RunController runs = new(fixture.Session, () => new EditorSettings(), [provider]);
+        try
+        {
+            Task start = runs.StartAsync(FakeDeviceProvider.Device, cancellationToken: TestContext.Current.CancellationToken);
+            await provider.OpenStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            Task dispose = runs.DisposeAsync().AsTask();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            // The device manager still waits for the provider's open before releasing it.
+            provider.Release();
+            await dispose.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            provider.Release();
+        }
+    }
+
+    [Fact]
     public void ModuleAsEntry_IsAValidProjectGraph()
     {
         ProjectModel project = EditorSession.CreateProject("p").WithModule(ModuleModel.Create("Login") with
