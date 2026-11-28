@@ -10,8 +10,8 @@ namespace AutoGameKit.Vision.Ocr.Interfaces;
 public interface IOcrEngine
 {
     /// <summary>Reads the text of an image.</summary>
-    /// <param name="image">Screen image; not modified or kept.</param>
+    /// <param name="image">Screen image; only read (safe to share with other threads), not kept.</param>
     /// <param name="region">Area to read, in image coordinates; null reads the whole image.</param>
     /// <returns>Recognised text; bounds are in <paramref name="image"/> coordinates.</returns>
-    Task<OcrResult> RecognizeAsync(Bitmap image, Rectangle? region = null, CancellationToken cancellationToken = default);
+    Task<OcrResult> RecognizeAsync(SearchImage image, Rectangle? region = null, CancellationToken cancellationToken = default);
 }

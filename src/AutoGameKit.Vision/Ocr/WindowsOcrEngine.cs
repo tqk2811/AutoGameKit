@@ -1,8 +1,11 @@
 using System.Drawing;
-using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using AutoGameKit.Vision.Ocr.Interfaces;
 using AutoGameKit.Vision.Ocr.Models;
+using Emgu.CV;
+using Emgu.CV.CvEnum;
+using Emgu.CV.Structure;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using WinOcrEngine = Windows.Media.Ocr.OcrEngine;
@@ -17,12 +20,22 @@ namespace AutoGameKit.Vision.Ocr;
 /// </summary>
 public sealed class WindowsOcrEngine : IOcrEngine
 {
+    /// <summary>Default for the shorter side small areas are enlarged to before reading.</summary>
+    public const int DefaultMinShortSide = 300;
+
     private readonly Language? _language;
+    private readonly int _minShortSide;
 
     /// <param name="languageTag">BCP-47 tag such as <c>en-US</c> or <c>vi</c>; null uses the user profile languages.</param>
+    /// <param name="minShortSide">
+    /// Areas whose shorter side is below this many pixels are enlarged to it (never beyond <c>MaxImageDimension</c>):
+    /// Windows OCR misses small text.
+    /// </param>
     /// <exception cref="NotSupportedException">No OCR language pack is installed for the language.</exception>
-    public WindowsOcrEngine(string? languageTag = null)
+    public WindowsOcrEngine(string? languageTag = null, int minShortSide = DefaultMinShortSide)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minShortSide);
+        _minShortSide = minShortSide;
         if (languageTag is not null)
         {
             _language = new Language(languageTag);
@@ -41,59 +54,65 @@ public sealed class WindowsOcrEngine : IOcrEngine
             ? WinOcrEngine.TryCreateFromUserProfileLanguages() is not null
             : WinOcrEngine.IsLanguageSupported(new Language(languageTag));
 
-    public async Task<OcrResult> RecognizeAsync(Bitmap image, Rectangle? region = null, CancellationToken cancellationToken = default)
+    public async Task<OcrResult> RecognizeAsync(SearchImage image, Rectangle? region = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(image);
         Rectangle area = region is { } r ? Rectangle.Intersect(r, new Rectangle(Point.Empty, image.Size)) : new Rectangle(Point.Empty, image.Size);
         if (area.Width <= 0 || area.Height <= 0)
             return new OcrResult(string.Empty, []);
 
-        // Windows OCR refuses images larger than MaxImageDimension: shrink, then map the bounds back.
-        double scale = Math.Min(1.0, (double)WinOcrEngine.MaxImageDimension / Math.Max(area.Width, area.Height));
+        Size target = GetTargetSize(area.Size, _minShortSide, (int)WinOcrEngine.MaxImageDimension);
         WinOcrEngine engine = (_language is null ? WinOcrEngine.TryCreateFromUserProfileLanguages() : WinOcrEngine.TryCreateFromLanguage(_language))
             ?? throw new NotSupportedException("Windows OCR engine could not be created.");
 
-        using SoftwareBitmap softwareBitmap = ToSoftwareBitmap(image, area, scale);
+        using SoftwareBitmap softwareBitmap = ToSoftwareBitmap(image, area, target);
         WinOcrResult result = await engine.RecognizeAsync(softwareBitmap).AsTask(cancellationToken).ConfigureAwait(false);
 
+        // Real factors after rounding, per axis.
+        double scaleX = (double)target.Width / area.Width;
+        double scaleY = (double)target.Height / area.Height;
         List<OcrLine> lines = result.Lines
             .Select(line => new OcrLine(
                 line.Text,
-                line.Words.Select(word => new OcrWord(word.Text, MapBack(word.BoundingRect, area, scale))).ToList()))
+                line.Words.Select(word => new OcrWord(word.Text, MapBack(word.BoundingRect, area, scaleX, scaleY))).ToList()))
             .ToList();
         return new OcrResult(string.Join(Environment.NewLine, lines.Select(x => x.Text)), lines);
     }
 
-    private static Rectangle MapBack(Windows.Foundation.Rect rect, Rectangle area, double scale)
-        => Rectangle.FromLTRB(
-            area.X + (int)Math.Floor(rect.Left / scale),
-            area.Y + (int)Math.Floor(rect.Top / scale),
-            area.X + (int)Math.Ceiling(rect.Right / scale),
-            area.Y + (int)Math.Ceiling(rect.Bottom / scale));
-
-    private static SoftwareBitmap ToSoftwareBitmap(Bitmap image, Rectangle area, double scale)
+    /// <summary>
+    /// Size the area is resampled to: small areas are enlarged so the shorter side reaches <paramref name="minShortSide"/>
+    /// (Windows OCR reads small text poorly), and nothing exceeds <paramref name="maxDimension"/> (Windows OCR refuses it).
+    /// The aspect ratio is kept; the result is rounded to whole pixels.
+    /// </summary>
+    internal static Size GetTargetSize(Size area, int minShortSide, int maxDimension)
     {
-        int width = Math.Max(1, (int)(area.Width * scale));
-        int height = Math.Max(1, (int)(area.Height * scale));
-        using Bitmap bgra = new(width, height, PixelFormat.Format32bppArgb);
-        using (Graphics graphics = Graphics.FromImage(bgra))
-        {
-            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-            graphics.DrawImage(image, new Rectangle(0, 0, width, height), area, GraphicsUnit.Pixel);
-        }
+        double scale = Math.Max(1.0, (double)minShortSide / Math.Min(area.Width, area.Height));
+        scale = Math.Min(scale, (double)maxDimension / Math.Max(area.Width, area.Height));
+        return new Size(
+            Math.Clamp((int)Math.Round(area.Width * scale), 1, maxDimension),
+            Math.Clamp((int)Math.Round(area.Height * scale), 1, maxDimension));
+    }
 
-        BitmapData data = bgra.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        try
-        {
-            byte[] pixels = new byte[width * height * 4];
-            for (int y = 0; y < height; y++)
-                System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + y * data.Stride, pixels, y * width * 4, width * 4);
-            // GDI+ 32bppArgb is laid out B, G, R, A in memory: the same as Bgra8.
-            return SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Bgra8, width, height, BitmapAlphaMode.Premultiplied);
-        }
-        finally
-        {
-            bgra.UnlockBits(data);
-        }
+    internal static Rectangle MapBack(Windows.Foundation.Rect rect, Rectangle area, double scaleX, double scaleY)
+        => Rectangle.FromLTRB(
+            area.X + (int)Math.Floor(rect.Left / scaleX),
+            area.Y + (int)Math.Floor(rect.Top / scaleY),
+            area.X + (int)Math.Ceiling(rect.Right / scaleX),
+            area.Y + (int)Math.Ceiling(rect.Bottom / scaleY));
+
+    /// <summary>Resamples the area of the shared (read-only) OpenCV image into a new BGRA SoftwareBitmap.</summary>
+    private static SoftwareBitmap ToSoftwareBitmap(SearchImage image, Rectangle area, Size target)
+    {
+        using Image<Bgr, byte> view = image.Image.GetSubRect(area);
+        using Mat resized = new();
+        Inter interpolation = target.Width >= area.Width ? Inter.Cubic : Inter.Area;
+        CvInvoke.Resize(view, resized, target, interpolation: interpolation);
+        using Mat bgra = new();
+        CvInvoke.CvtColor(resized, bgra, ColorConversion.Bgr2Bgra);
+
+        byte[] pixels = new byte[target.Width * target.Height * 4];
+        // A Mat freshly allocated by CvtColor is continuous: rows are packed without padding.
+        Marshal.Copy(bgra.DataPointer, pixels, 0, pixels.Length);
+        return SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Bgra8, target.Width, target.Height, BitmapAlphaMode.Premultiplied);
     }
 }
