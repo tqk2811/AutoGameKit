@@ -18,10 +18,17 @@ namespace AutoGameKit.Runtime.Expressions;
 /// </summary>
 public sealed class CompiledExpression
 {
-    /// <summary>Longest accepted source, and deepest nesting: bounds parse time and stack use.</summary>
+    /// <summary>Longest accepted source: bounds parse time.</summary>
     public const int MaxLength = 4096;
 
+    /// <summary>
+    /// Deepest syntax tree, every node counted (operators included, so a chain <c>a + a + ...</c> of more than 64
+    /// terms is too deep): bounds the stack used by evaluation, which recurses once per tree level.
+    /// </summary>
     public const int MaxDepth = 64;
+
+    /// <summary>Most syntax tree nodes (literals, variables, members, operators): bounds evaluation time and memory.</summary>
+    public const int MaxNodes = 512;
 
     private readonly Node _root;
 
@@ -55,28 +62,31 @@ public sealed class CompiledExpression
 
     public override string ToString() => Source;
 
-    private abstract class Node
+    private abstract class Node(int depth)
     {
+        /// <summary>Levels of the subtree rooted here (1 for a leaf).</summary>
+        public int Depth { get; } = depth;
+
         public abstract object? Evaluate(IVariableReader variables);
     }
 
-    private sealed class Literal(object? value) : Node
+    private sealed class Literal(object? value) : Node(1)
     {
         public override object? Evaluate(IVariableReader variables) => value;
     }
 
-    private sealed class Variable(string name) : Node
+    private sealed class Variable(string name) : Node(1)
     {
         public override object? Evaluate(IVariableReader variables)
             => variables.TryGet(name, out object? value) ? value : throw new ExpressionException($"Variable '{name}' is not set.");
     }
 
-    private sealed class Member(Node target, string name) : Node
+    private sealed class Member(Node target, string name) : Node(target.Depth + 1)
     {
         public override object? Evaluate(IVariableReader variables) => RuntimeValues.GetMember(target.Evaluate(variables), name);
     }
 
-    private sealed class Unary(string op, Node operand) : Node
+    private sealed class Unary(string op, Node operand) : Node(operand.Depth + 1)
     {
         public override object? Evaluate(IVariableReader variables)
         {
@@ -87,7 +97,7 @@ public sealed class CompiledExpression
         }
     }
 
-    private sealed class Binary(string op, Node left, Node right) : Node
+    private sealed class Binary(string op, Node left, Node right) : Node(Math.Max(left.Depth, right.Depth) + 1)
     {
         public override object? Evaluate(IVariableReader variables)
         {
@@ -152,6 +162,7 @@ public sealed class CompiledExpression
         private readonly List<Token> _tokens;
         private int _index;
         private int _depth;
+        private int _nodes;
 
         public Parser(string source)
         {
@@ -175,7 +186,7 @@ public sealed class CompiledExpression
         {
             Node left = ParseAnd();
             while (Accept("or", "||"))
-                left = new Binary("or", left, ParseAnd());
+                left = Make(new Binary("or", left, ParseAnd()));
             return left;
         }
 
@@ -183,7 +194,7 @@ public sealed class CompiledExpression
         {
             Node left = ParseEquality();
             while (Accept("and", "&&"))
-                left = new Binary("and", left, ParseEquality());
+                left = Make(new Binary("and", left, ParseEquality()));
             return left;
         }
 
@@ -191,7 +202,7 @@ public sealed class CompiledExpression
         {
             Node left = ParseComparison();
             while (AcceptOperator(out string? op, "==", "!="))
-                left = new Binary(op, left, ParseComparison());
+                left = Make(new Binary(op, left, ParseComparison()));
             return left;
         }
 
@@ -199,7 +210,7 @@ public sealed class CompiledExpression
         {
             Node left = ParseAdditive();
             while (AcceptOperator(out string? op, "<", "<=", ">", ">="))
-                left = new Binary(op, left, ParseAdditive());
+                left = Make(new Binary(op, left, ParseAdditive()));
             return left;
         }
 
@@ -207,7 +218,7 @@ public sealed class CompiledExpression
         {
             Node left = ParseMultiplicative();
             while (AcceptOperator(out string? op, "+", "-"))
-                left = new Binary(op, left, ParseMultiplicative());
+                left = Make(new Binary(op, left, ParseMultiplicative()));
             return left;
         }
 
@@ -215,7 +226,7 @@ public sealed class CompiledExpression
         {
             Node left = ParseUnary();
             while (AcceptOperator(out string? op, "*", "/", "%"))
-                left = new Binary(op, left, ParseUnary());
+                left = Make(new Binary(op, left, ParseUnary()));
             return left;
         }
 
@@ -224,9 +235,9 @@ public sealed class CompiledExpression
             Enter();
             Node node;
             if (Accept("not", "!"))
-                node = new Unary("not", ParseUnary());
+                node = Make(new Unary("not", ParseUnary()));
             else if (AcceptOperator(out _, "-"))
-                node = new Unary("-", ParseUnary());
+                node = Make(new Unary("-", ParseUnary()));
             else
                 node = ParsePostfix();
             _depth--;
@@ -240,7 +251,7 @@ public sealed class CompiledExpression
             {
                 if (Current.Kind != TokenKind.Identifier)
                     throw Error("Expected a member name after '.'");
-                node = new Member(node, Current.Text);
+                node = Make(new Member(node, Current.Text));
                 _index++;
             }
             return node;
@@ -254,16 +265,16 @@ public sealed class CompiledExpression
                 case TokenKind.Number:
                 case TokenKind.String:
                     _index++;
-                    return new Literal(token.Value);
+                    return Make(new Literal(token.Value));
                 case TokenKind.Identifier:
                     _index++;
                     return token.Text switch
                     {
-                        "true" => new Literal(true),
-                        "false" => new Literal(false),
-                        "null" => new Literal(null),
+                        "true" => Make(new Literal(true)),
+                        "false" => Make(new Literal(false)),
+                        "null" => Make(new Literal(null)),
                         "and" or "or" or "not" => throw Error($"Unexpected '{token.Text}'"),
-                        _ => new Variable(token.Text),
+                        _ => Make(new Variable(token.Text)),
                     };
                 case TokenKind.Operator when token.Text == "(":
                     _index++;
@@ -278,6 +289,16 @@ public sealed class CompiledExpression
                 default:
                     throw Error($"Unexpected '{token.Text}'");
             }
+        }
+
+        // Every tree node goes through here: counts it and checks the depth of the tree built so far.
+        private Node Make(Node node)
+        {
+            if (++_nodes > MaxNodes)
+                throw Error($"Expression has more than {MaxNodes} parts");
+            if (node.Depth > MaxDepth)
+                throw Error($"Expression nests deeper than {MaxDepth} levels");
+            return node;
         }
 
         private void Enter()

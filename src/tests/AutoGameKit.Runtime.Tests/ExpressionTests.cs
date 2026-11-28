@@ -106,4 +106,27 @@ public class ExpressionTests
         Assert.False(_variables.Contains("fresh"));
         Assert.Equal(99L, shadow.Snapshot()["count"]);
     }
+
+    [Fact]
+    public void ALongOperatorChain_IsRefused_AsTooDeep()
+    {
+        // Left-associative: 65 terms make a tree 65 levels deep, which evaluation would recurse through.
+        string ok = string.Join(" + ", Enumerable.Repeat("1", 64));
+        string tooDeep = string.Join(" + ", Enumerable.Repeat("1", 65));
+
+        Assert.Equal(64.0, CompiledExpression.Parse(ok).Evaluate(_variables));
+        ExpressionException error = Assert.Throws<ExpressionException>(() => CompiledExpression.Parse(tooDeep));
+        Assert.Contains("deeper than 64", error.Message);
+    }
+
+    [Fact]
+    public void TooManyParts_AreRefused_EvenWhenShallow()
+    {
+        // 9 groups of 32 terms: about 41 levels deep but 575 nodes.
+        string group = "(" + string.Join("+", Enumerable.Repeat("1", 32)) + ")";
+        string wide = string.Join("+", Enumerable.Repeat(group, 9));
+
+        ExpressionException error = Assert.Throws<ExpressionException>(() => CompiledExpression.Parse(wide));
+        Assert.Contains("more than 512 parts", error.Message);
+    }
 }
