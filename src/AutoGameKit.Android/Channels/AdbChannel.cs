@@ -16,6 +16,15 @@ internal sealed class AdbChannel : IAndroidChannel
 
     public Size? ScreenSize => null;
 
+    // Device loss over adb is tracked by AdbCommandRunner; this channel has no connection of its own.
+    public bool IsAlive => true;
+
+    public event EventHandler? Disconnected
+    {
+        add { }
+        remove { }
+    }
+
     public Task<Bitmap> CaptureAsync(CancellationToken cancellationToken) => _runner.ScreencapAsync(cancellationToken);
 
     public Task TapAsync(Point point, CancellationToken cancellationToken)
@@ -36,7 +45,13 @@ internal sealed class AdbChannel : IAndroidChannel
     {
         if (text.Any(c => c > 0x7E || c < 0x20))
             throw new NotSupportedException("adb 'input text' only supports printable ASCII; enable scrcpy for other characters.");
-        return text.Length == 0 ? Task.CompletedTask : _runner.ShellAsync($"input text {AdbTextEscaper.Quote(text)}", cancellationToken);
+        return TypeAsync(text, cancellationToken);
+    }
+
+    private async Task TypeAsync(string text, CancellationToken cancellationToken)
+    {
+        foreach (string command in AdbTextEscaper.BuildInputTextCommands(text))
+            await _runner.ShellAsync(command, cancellationToken);
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;

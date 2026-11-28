@@ -3,6 +3,7 @@ using AutoGameKit.Android.Helpers;
 using AutoGameKit.Android.Interfaces;
 using AutoGameKit.Core.Models;
 using AutoGameKit.Device.Enums;
+using AutoGameKit.Device.Helpers;
 using AutoGameKit.Device.Interfaces;
 using AutoGameKit.Device.Models;
 
@@ -11,75 +12,90 @@ namespace AutoGameKit.Android;
 /// <summary>
 /// An Android device driven over adb, optionally with scrcpy for capture and input.
 /// Created by <see cref="AdbDeviceProvider.OpenAsync"/>; owns its channel (and the scrcpy session).
+/// <para>
+/// Coordinates: input points, <see cref="Frame.Size"/> of <see cref="CaptureAsync"/> and
+/// <see cref="GetScreenSizeAsync"/> are one pixel space, also when the display is rotated: the
+/// channel's size when it knows one (scrcpy video size), else the display size rotated as the display
+/// currently is.
+/// </para>
+/// <para>
+/// Dispose waits for running operations (and cancels them) before closing the channel; operations
+/// started after dispose throw <see cref="ObjectDisposedException"/>.
+/// </para>
 /// </summary>
 public sealed class AndroidDevice : IAndroidDevice
 {
     private readonly AdbCommandRunner _runner;
     private readonly IAndroidChannel _channel;
-    private int _disposed;
+    private readonly DeviceOperationGate _gate;
+    private int _disconnected;
+    private int _disposing;
 
     internal AndroidDevice(DeviceInfo info, AdbCommandRunner runner, IAndroidChannel channel)
     {
         Info = info;
         _runner = runner;
         _channel = channel;
+        _gate = new DeviceOperationGate(this);
+        _runner.DeviceLost += OnConnectionLost;
+        _channel.Disconnected += OnConnectionLost;
     }
 
     public DeviceInfo Info { get; }
 
-    public bool IsAlive => Volatile.Read(ref _disposed) == 0;
+    public bool IsAlive => !_gate.IsClosed && !_runner.IsDeviceLost && _channel.IsAlive;
 
-    // Not raised yet: dead devices are only detected through IsAlive.
-    public event EventHandler? Disconnected { add { } remove { } }
+    public event EventHandler? Disconnected;
 
     public async Task<Size> GetScreenSizeAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
         if (_channel.ScreenSize is Size known)
             return known;
-        string wmSize = await _runner.ShellAsync("wm size", cancellationToken);
+        string wmSize = await _runner.ShellAsync("wm size", op.Token);
         Size natural = AdbOutputParser.ParseWmSize(wmSize)
             ?? throw new AndroidDeviceException(Info.Id, $"Cannot read screen size from 'wm size': {wmSize.Trim()}");
-        string input = await _runner.ShellAsync("dumpsys input", cancellationToken);
-        return AdbOutputParser.ApplyRotation(natural, AdbOutputParser.ParseSurfaceOrientation(input));
+        string display = await _runner.ShellAsync("dumpsys display", op.Token);
+        return AdbOutputParser.ApplyRotation(natural, AdbOutputParser.ParseDisplayOrientation(display));
     }
 
     public async Task<Frame> CaptureAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        Bitmap bitmap = await _channel.CaptureAsync(cancellationToken);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        Bitmap bitmap = await _channel.CaptureAsync(op.Token);
         return new Frame(bitmap, Info.Key);
     }
 
-    public Task TapAsync(Point point, CancellationToken cancellationToken = default)
+    public async Task TapAsync(Point point, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        return _channel.TapAsync(point, cancellationToken);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        await _channel.TapAsync(point, op.Token);
     }
 
-    public Task LongPressAsync(Point point, TimeSpan duration, CancellationToken cancellationToken = default)
+    public async Task LongPressAsync(Point point, TimeSpan duration, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        return _channel.LongPressAsync(point, duration, cancellationToken);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        await _channel.LongPressAsync(point, duration, op.Token);
     }
 
-    public Task SwipeAsync(Point from, Point to, TimeSpan duration, CancellationToken cancellationToken = default)
+    public async Task SwipeAsync(Point from, Point to, TimeSpan duration, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        return _channel.SwipeAsync(from, to, duration, cancellationToken);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        await _channel.SwipeAsync(from, to, duration, op.Token);
     }
 
-    public Task KeyAsync(DeviceKey key, CancellationToken cancellationToken = default)
+    public async Task KeyAsync(DeviceKey key, CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        return _channel.KeyAsync(AndroidKeyCodes.Get(key), cancellationToken);
+        int code = AndroidKeyCodes.Get(key);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        await _channel.KeyAsync(code, op.Token);
     }
 
-    public Task InputTextAsync(string text, CancellationToken cancellationToken = default)
+    public async Task InputTextAsync(string text, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(text);
-        ThrowIfDisposed();
-        return _channel.InputTextAsync(text, cancellationToken);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        await _channel.InputTextAsync(text, op.Token);
     }
 
     public Task BackAsync(CancellationToken cancellationToken = default) => KeyAsync(DeviceKey.Back, cancellationToken);
@@ -89,18 +105,19 @@ public sealed class AndroidDevice : IAndroidDevice
     public async Task StartAppAsync(string packageName, string? activity = null, CancellationToken cancellationToken = default)
     {
         ValidatePackageName(packageName);
-        ThrowIfDisposed();
+        if (activity is not null)
+            ValidatePackageName(activity);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
         if (activity is null)
         {
             // monkey resolves the launcher activity, so callers only need the package name.
-            string output = await _runner.ShellAsync($"monkey -p {packageName} -c android.intent.category.LAUNCHER 1", cancellationToken);
+            string output = await _runner.ShellAsync($"monkey -p {packageName} -c android.intent.category.LAUNCHER 1", op.Token);
             if (output.Contains("No activities found", StringComparison.OrdinalIgnoreCase))
                 throw new AndroidDeviceException(Info.Id, $"Package {packageName} has no launcher activity (is it installed?).");
         }
         else
         {
-            ValidatePackageName(activity);
-            string output = await _runner.ShellAsync($"am start -n {packageName}/{activity}", cancellationToken);
+            string output = await _runner.ShellAsync($"am start -n {packageName}/{activity}", op.Token);
             if (output.Contains("Error", StringComparison.Ordinal))
                 throw new AndroidDeviceException(Info.Id, $"am start failed: {output.Trim()}");
         }
@@ -109,24 +126,58 @@ public sealed class AndroidDevice : IAndroidDevice
     public async Task StopAppAsync(string packageName, CancellationToken cancellationToken = default)
     {
         ValidatePackageName(packageName);
-        ThrowIfDisposed();
-        await _runner.ShellAsync($"am force-stop {packageName}", cancellationToken);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        await _runner.ShellAsync($"am force-stop {packageName}", op.Token);
+    }
+
+    public async Task<string?> GetForegroundAppAsync(CancellationToken cancellationToken = default)
+    {
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        string output = await _runner.ShellAsync("dumpsys activity activities", op.Token);
+        return AdbOutputParser.ParseResumedPackage(output);
+    }
+
+    public async Task<bool> IsAppRunningAsync(string packageName, CancellationToken cancellationToken = default)
+    {
+        ValidatePackageName(packageName);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        // pidof exits 1 when nothing matches: that is an answer, not a failure.
+        string output = await _runner.ShellAsync($"pidof {packageName} || true", op.Token);
+        return AdbOutputParser.HasPid(output);
+    }
+
+    public async Task<string> ShellAsync(string command, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(command);
+        using DeviceOperationGate.Operation op = _gate.Enter(cancellationToken);
+        return await _runner.ShellAsync(command, op.Token);
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        bool first = Interlocked.Exchange(ref _disposing, 1) == 0;
+        await _gate.CloseAsync();
+        if (!first)
             return;
+        _runner.DeviceLost -= OnConnectionLost;
+        _channel.Disconnected -= OnConnectionLost;
         await _channel.DisposeAsync();
     }
 
-    /// <summary>Package and activity names go into a shell command line: allow only their legal characters.</summary>
+    private void OnConnectionLost(object? sender, EventArgs e)
+    {
+        if (Interlocked.Exchange(ref _disconnected, 1) == 0 && !_gate.IsClosed)
+            Disconnected?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Package and activity names go into a shell command line unquoted: allow only characters that
+    /// are legal in them and inert for <c>sh</c> (so no <c>$</c> of nested class names).
+    /// </summary>
     private static void ValidatePackageName(string name)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        if (!name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '$'))
+        if (!name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_'))
             throw new ArgumentException($"Invalid package or activity name '{name}'.", nameof(name));
     }
-
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed != 0, this);
 }
