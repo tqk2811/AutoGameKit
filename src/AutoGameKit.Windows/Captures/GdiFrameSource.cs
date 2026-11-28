@@ -1,4 +1,5 @@
 using System.Drawing;
+using AutoGameKit.Windows.Helpers;
 using AutoGameKit.Windows.Interfaces;
 using TqkLibrary.WinApi;
 using TqkLibrary.WinApi.Enums;
@@ -24,9 +25,23 @@ internal sealed class GdiFrameSource : IWindowFrameSource
         _type = type;
     }
 
-    public Size Size => NativeMethods.GetWindowScreenRect(_hwnd)?.Size ?? Size.Empty;
+    // GDI sizes the image with GetWindowRect of the calling thread's DPI context and the window draws
+    // itself in its own context: run both in the window's context so they agree. For a DPI virtualized
+    // window the image is then in its logical pixels (CaptureGeometry handles the scale).
+    public Size Size
+    {
+        get
+        {
+            using DpiScope scope = DpiScope.OfWindow(_hwnd);
+            return NativeMethods.GetWindowScreenRect(_hwnd)?.Size ?? Size.Empty;
+        }
+    }
 
-    public Bitmap? Capture() => _hwnd.Capture(_type);
+    public Bitmap? Capture()
+    {
+        using DpiScope scope = DpiScope.OfWindow(_hwnd);
+        return _hwnd.Capture(_type);
+    }
 
     public void Dispose()
     {

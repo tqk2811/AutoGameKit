@@ -137,25 +137,176 @@ public class WindowDeviceIntegrationTests
         Assert.Equal(WindowDeviceProvider.FormatHandle(window.Handle), info.Id);
     }
 
-    /// <summary>Captures the device and returns the bounding box of the red marker in device pixels.</summary>
-    private static async Task<Rectangle> CaptureMarkerAsync(IDevice device)
+    [Theory]
+    [MemberData(nameof(CaptureModes))]
+    public async Task DpiUnawareWindow_TapOnCapturedMarker_LandsOnMarkerInLogicalCoordinates(WindowCaptureMode mode)
     {
-        // Graphics Capture may need a moment before its first frame.
-        for (int attempt = 0; ; attempt++)
+        // Meaningful on displays above 100% scaling: the window is then DPI virtualized, its client
+        // coordinates are logical while Graphics Capture (and GetWindowRect here) are physical.
+        using TestWindow window = await TestWindow.StartAsync($"agk-unaware-{Guid.NewGuid():N}", Color.FromArgb(0, 0, 255), dpiUnaware: true);
+        await using IDevice device = await new WindowDeviceProvider(new WindowDeviceOptions { CaptureMode = mode })
+            .OpenAsync(WindowDeviceProvider.Describe(window.Handle), Ct);
+
+        Rectangle marker = await CaptureMarkerAsync(device);
+        await device.TapAsync(marker.Center(), Ct);
+
+        Point expected = TestWindow.MarkerBounds.Center();
+        string down = await window.WaitEventAsync(e => e.StartsWith("down ", StringComparison.Ordinal), Ct);
+        string[] xy = down["down ".Length..].Split(',');
+        // One logical pixel of tolerance: a physical pixel may round to either neighbour.
+        Assert.InRange(int.Parse(xy[0]), expected.X - 1, expected.X + 1);
+        Assert.InRange(int.Parse(xy[1]), expected.Y - 1, expected.Y + 1);
+    }
+
+    [Theory]
+    [MemberData(nameof(CaptureModes))]
+    public async Task ChildTarget_FramesAreChildAreaAndTapGoesToChild(WindowCaptureMode mode)
+    {
+        using TestWindow window = await TestWindow.StartAsync($"agk-child-{Guid.NewGuid():N}", Color.FromArgb(0, 0, 255), withChild: true);
+        WindowDeviceOptions options = new()
+        {
+            CaptureMode = mode,
+            Child = new WindowChildSelector { TitleContains = TestWindow.ChildTitle },
+        };
+        await using IDevice device = await new WindowDeviceProvider(options).OpenAsync(WindowDeviceProvider.Describe(window.Handle), Ct);
+
+        Size size = await device.GetScreenSizeAsync(Ct);
+        using (Frame frame = await CaptureWithRetryAsync(device))
+        {
+            Assert.Equal(TestWindow.ChildBounds.Size, frame.Size);
+            Assert.Equal(size, frame.Size);
+            // The red marker of the parent lies outside the child: a cropped frame must not contain it.
+            Assert.Null(FindColor(frame.Image, TestWindow.Marker));
+        }
+
+        await device.TapAsync(new Point(10, 20), Ct);
+
+        await window.WaitEventAsync(e => e == "child down 10,20", Ct);
+        await window.WaitEventAsync(e => e == "child up 10,20", Ct);
+    }
+
+    [Fact]
+    public async Task LongPress_WindowClosedWhileHolding_KeepsOriginalCancellation()
+    {
+        TestWindow window = await TestWindow.StartAsync($"agk-{Guid.NewGuid():N}", Color.FromArgb(0, 0, 255));
+        await using IDevice device = await new WindowDeviceProvider().OpenAsync(WindowDeviceProvider.Describe(window.Handle), Ct);
+        using CancellationTokenSource cts = new();
+
+        Task press = device.LongPressAsync(new Point(50, 50), TimeSpan.FromMinutes(5), cts.Token);
+        await window.WaitEventAsync(e => e.StartsWith("down ", StringComparison.Ordinal), Ct);
+        window.Dispose();
+        await WaitUntilAsync(() => !device.IsAlive, "the window to close");
+        cts.Cancel();
+
+        // The button release in finally fails on the closed window; it must not replace the cancellation.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => press);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhilePressRuns_CancelsItAndLaterCallsThrowObjectDisposed()
+    {
+        using TestWindow window = await TestWindow.StartAsync($"agk-{Guid.NewGuid():N}", Color.FromArgb(0, 0, 255));
+        IDevice device = await new WindowDeviceProvider().OpenAsync(WindowDeviceProvider.Describe(window.Handle), Ct);
+
+        Task press = device.LongPressAsync(new Point(50, 50), TimeSpan.FromMinutes(5), Ct);
+        await window.WaitEventAsync(e => e.StartsWith("down ", StringComparison.Ordinal), Ct);
+        await device.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => press);
+        await window.WaitEventAsync(e => e.StartsWith("up ", StringComparison.Ordinal), Ct);
+        Assert.False(device.IsAlive);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => device.CaptureAsync(Ct));
+    }
+
+    [Fact]
+    public async Task Disconnected_RaisedWhenWindowCloses()
+    {
+        TestWindow window = await TestWindow.StartAsync($"agk-{Guid.NewGuid():N}", Color.FromArgb(0, 0, 255));
+        await using IDevice device = await new WindowDeviceProvider().OpenAsync(WindowDeviceProvider.Describe(window.Handle), Ct);
+        int raised = 0;
+        device.Disconnected += (_, _) => Interlocked.Increment(ref raised);
+
+        window.Dispose();
+        await WaitUntilAsync(() => !device.IsAlive, "the window to close");
+        await Assert.ThrowsAsync<WindowDeviceException>(() => device.TapAsync(Point.Empty, Ct));
+        await Assert.ThrowsAsync<WindowDeviceException>(() => device.TapAsync(Point.Empty, Ct));
+
+        Assert.Equal(1, raised);
+    }
+
+    /// <summary>
+    /// SendInput moves the real cursor and activates the window: opt in with
+    /// <c>AUTOGAMEKIT_SENDINPUT=1</c> (do not touch the mouse while it runs).
+    /// </summary>
+    [Fact]
+    public async Task SendInput_TapLandsOnMarker()
+    {
+        Assert.SkipUnless(Environment.GetEnvironmentVariable("AUTOGAMEKIT_SENDINPUT") == "1", "Set AUTOGAMEKIT_SENDINPUT=1 to run (moves the real mouse).");
+        using TestWindow window = await TestWindow.StartAsync($"agk-send-{Guid.NewGuid():N}", Color.FromArgb(0, 0, 255));
+        await using IDevice device = await new WindowDeviceProvider(new WindowDeviceOptions { InputMode = WindowInputMode.SendInput })
+            .OpenAsync(WindowDeviceProvider.Describe(window.Handle), Ct);
+
+        Rectangle marker = await CaptureMarkerAsync(device);
+        await device.TapAsync(marker.Center(), Ct);
+
+        Point expected = TestWindow.MarkerBounds.Center();
+        await window.WaitEventAsync(e => e == $"down {expected.X},{expected.Y}", Ct);
+    }
+
+    private static async Task<Frame> CaptureWithRetryAsync(IDevice device)
+    {
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (true)
         {
             try
             {
-                using Frame frame = await device.CaptureAsync(Ct);
-                Rectangle? box = FindColor(frame.Image, TestWindow.Marker);
-                if (box is Rectangle found)
-                    return found;
-                if (attempt >= 20)
-                    Assert.Fail($"Marker not found in {frame.Size} capture of {device.Info}.");
+                Frame frame = await device.CaptureAsync(Ct);
+                // Graphics Capture: the first frames may predate the layout; wait for the child color.
+                if (FindColor(frame.Image, Color.FromArgb(0, 200, 200)) is not null || DateTime.UtcNow >= deadline)
+                    return frame;
+                frame.Dispose();
             }
-            catch (WindowDeviceException) when (attempt < 20)
+            catch (WindowDeviceException) when (DateTime.UtcNow < deadline)
             {
             }
-            await Task.Delay(100, Ct);
+            await Task.Yield();
+        }
+    }
+
+    /// <summary>Captures the device and returns the bounding box of the red marker in device pixels.</summary>
+    private static async Task<Rectangle> CaptureMarkerAsync(IDevice device)
+    {
+        // Graphics Capture may need a moment before its first frame: poll until a deadline.
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (true)
+        {
+            string state;
+            try
+            {
+                using Frame frame = await device.CaptureAsync(Ct);
+                if (FindColor(frame.Image, TestWindow.Marker) is Rectangle found)
+                    return found;
+                state = $"marker not found in {frame.Size} capture";
+            }
+            catch (WindowDeviceException ex)
+            {
+                state = ex.Message;
+            }
+            if (DateTime.UtcNow >= deadline)
+                Assert.Fail($"{device.Info}: {state}");
+            await Task.Yield();
+        }
+    }
+
+    /// <summary>Polls until <paramref name="condition"/> holds or the deadline passes.</summary>
+    private static async Task WaitUntilAsync(Func<bool> condition, string what)
+    {
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline)
+                Assert.Fail($"Timed out waiting for {what}.");
+            await Task.Yield();
         }
     }
 
