@@ -5,7 +5,8 @@ Nhận diện bằng ảnh (OpenCV, OCR, embedding) hoặc gọi hàm game qua D
 xử lý ảnh không đủ thì dùng AI agent kết hợp RAG trên kho tình huống đã gặp.
 Kịch bản viết bằng **sơ đồ kéo thả** thay cho script engine.
 
-> Trạng thái: bản nháp. Đã chốt một số quyết định ở [mục 8](#8-quyết-định-đã-chốt-2026-11-28), còn lại ở [Câu hỏi còn mở](#9-câu-hỏi-còn-mở).
+> Trạng thái (2026-11-29): thiết kế đã chốt, các quyết định nằm ở [mục 8](#8-quyết-định-đã-chốt-2026-11-28), [Câu hỏi còn mở](#9-câu-hỏi-còn-mở) đã trả lời hết.
+> Code đã có project cho giai đoạn 1–5, chưa làm giai đoạn 6–7 (xem [Lộ trình](#6-lộ-trình)).
 
 ## 1. Phạm vi
 
@@ -24,7 +25,9 @@ flowchart TB
     Graph["Graph<br/>(mô hình sơ đồ + lưu file)"]
     Runtime["Runtime<br/>(chạy sơ đồ)"]
     Vision["Vision<br/>(OpenCV, OCR, embedding)"]
+    RuntimeAgent["Runtime.Agent<br/>(xử lý kẹt, hạn mức AI)"]
     Agent["Agent<br/>(RAG + AI khi kẹt)"]
+    Qdrant["Qdrant.Hosting<br/>(chạy Qdrant cục bộ)"]
     Device["Device<br/>(giao diện thiết bị chung)"]
     Windows["Windows<br/>(capture + input native)"]
     Android["Android<br/>(ADB, scrcpy)"]
@@ -34,7 +37,9 @@ flowchart TB
     Graph --> Runtime
     Runtime --> Vision
     Runtime --> Device
-    Runtime --> Agent
+    Runtime --> RuntimeAgent
+    RuntimeAgent --> Agent
+    Agent --> Qdrant
     Device --> Windows
     Device --> Android
     Device --> Inject
@@ -51,6 +56,8 @@ flowchart TB
 | `Graph` | Mô hình sơ đồ (module, lệnh, cạnh, biến), lưu và đọc file JSON, kiểm lỗi sơ đồ. |
 | `Runtime` | Thực thi sơ đồ, quản lý biến, timeout, retry, phát hiện kẹt, ghi lại lịch sử chạy. |
 | `Agent` | Kho tình huống (vector DB), tra cứu mẫu cũ, gọi model vision, lưu kết quả thành mẫu mới. |
+| `Runtime.Agent` | Nối `Runtime` với `Agent`: xử lý kẹt (`AgentStuckHandler`), đổi gợi ý của AI thành thao tác, giới hạn số lần gọi AI. |
+| `Qdrant.Hosting` | Thư viện khởi động Qdrant cục bộ: tải `qdrant.exe`, mở/đóng tiến trình, nạp/xuất snapshot. Launcher khi debug và tool đều gọi lại (xem [8.1](#81-qdrant-khi-debug-và-khi-bật-tool)). |
 | `Editor` | Ứng dụng soạn sơ đồ kéo thả, chạy thử, xem trực tiếp bước đang chạy. |
 
 ## 3. Sơ đồ kéo thả hai cấp
@@ -166,38 +173,44 @@ flowchart TB
   tự giải quyết mà không cần gọi AI.
 - Người dùng xem lại các mẫu do AI tạo trong Editor, duyệt hoặc chuyển thành module chính thức.
 
-## 5. Cấu trúc thư mục (dự kiến)
+## 5. Cấu trúc thư mục
 
 ```
 AutoGameKit/
 ├── docs/                 tài liệu, kế hoạch
 ├── src/
+│   ├── AutoGameKit.slnx, AutoGameKit.slnLaunch, global.json, Directory.Build.*
 │   ├── AutoGameKit.Core/
 │   ├── AutoGameKit.Device/
 │   ├── AutoGameKit.Windows/
 │   ├── AutoGameKit.Android/
-│   ├── AutoGameKit.Inject/          (loader + nạp plugin C#)
+│   ├── AutoGameKit.Inject/          (chưa có, giai đoạn 6: loader + nạp plugin C#)
 │   ├── AutoGameKit.Vision/
 │   ├── AutoGameKit.Graph/
 │   ├── AutoGameKit.Runtime/
+│   ├── AutoGameKit.Runtime.Agent/   (nối Runtime với Agent khi kẹt)
 │   ├── AutoGameKit.Agent/
+│   ├── AutoGameKit.Qdrant.Hosting/  (thư viện chạy Qdrant cục bộ)
 │   ├── AutoGameKit.Editor/
-│   └── tests/
+│   ├── tools/
+│   │   ├── AutoGameKit.Qdrant.Launcher/
+│   │   └── qdrant/                  (qdrant.exe tải về, bị .gitignore)
+│   └── tests/                       (mỗi project một <Tên>.Tests)
 ├── README.md
 └── .gitignore
 ```
 
 ## 6. Lộ trình
 
-| Giai đoạn | Nội dung | Kết quả kiểm được |
-|---|---|---|
-| 1. Nền | `Core`, `Device`, `Android`, `Windows` | Chụp ảnh và chạm được trên nhiều máy Android và nhiều cửa sổ cùng lúc |
-| 2. Nhận diện | `Vision`: tìm ảnh, OCR | Tìm được nút trên ảnh mẫu, có test |
-| 3. Sơ đồ + Runtime | `Graph`, `Runtime`, bộ lệnh cơ bản | Chạy được kịch bản viết tay bằng JSON trên nhiều thiết bị song song |
-| 4. Editor | Kéo thả hai cấp, khung thuộc tính, chạy thử, tô sáng bước đang chạy + MCP server HTTP | Soạn và chạy kịch bản không cần sửa JSON |
-| 5. Xử lý kẹt | `Agent`: kho tình huống (Qdrant), embedding ONNX, RAG, gọi AI | Kịch bản tự thoát khỏi một popup lạ |
-| 6. Inject (làm sau) | Loader nạp DLL native, nạp plugin C# của game, lệnh do plugin khai báo hiện trong Editor | Nạp được DLL + plugin mẫu vào một game test tự viết và gọi được một hàm |
-| 7. Hoàn thiện | Plugin lệnh bên thứ ba, đóng gói | Bản phát hành đầu tiên |
+| Giai đoạn | Nội dung | Kết quả kiểm được | Tình trạng (2026-11-29) |
+|---|---|---|---|
+| 1. Nền | `Core`, `Device`, `Android`, `Windows` | Chụp ảnh và chạm được trên nhiều máy Android và nhiều cửa sổ cùng lúc | Đã có code + test |
+| 2. Nhận diện | `Vision`: tìm ảnh, OCR | Tìm được nút trên ảnh mẫu, có test | Đã có code + test |
+| 3. Sơ đồ + Runtime | `Graph`, `Runtime`, bộ lệnh cơ bản | Chạy được kịch bản viết tay bằng JSON trên nhiều thiết bị song song | Đã có code + test |
+| 4. Editor | Kéo thả hai cấp, khung thuộc tính, chạy thử, tô sáng bước đang chạy + MCP server HTTP | Soạn và chạy kịch bản không cần sửa JSON | Đã có code + test, đang sửa lỗi MCP/Editor |
+| 5. Xử lý kẹt | `Agent`, `Runtime.Agent`, `Qdrant.Hosting`: kho tình huống (Qdrant), embedding ONNX, RAG, gọi AI | Kịch bản tự thoát khỏi một popup lạ | Đã có code + test |
+| 6. Inject (làm sau) | Loader nạp DLL native, nạp plugin C# của game, lệnh do plugin khai báo hiện trong Editor | Nạp được DLL + plugin mẫu vào một game test tự viết và gọi được một hàm | Chưa làm |
+| 7. Hoàn thiện | Plugin lệnh bên thứ ba, đóng gói | Bản phát hành đầu tiên | Chưa làm |
 
 ## 7. Rủi ro
 
@@ -238,7 +251,7 @@ Làm theo cách của dự án Krag (`Krag.Qdrant.Launcher`):
   chờ tới khi Qdrant sẵn sàng rồi mới cho chạy quy trình. Tắt tool thì đóng tiến trình Qdrant do tool mở
   (không đóng Qdrant do người khác mở). Tắt chế độ này thì tool nối tới Qdrant theo
   địa chỉ cấu hình.
-- Phần khởi động Qdrant viết thành thư viện dùng chung, launcher khi debug và tool đều gọi lại.
+- Phần khởi động Qdrant viết thành thư viện dùng chung `AutoGameKit.Qdrant.Hosting`, launcher khi debug và tool đều gọi lại.
 - Dữ liệu Qdrant khi debug nằm trong thư mục bị `.gitignore`. Qdrant dùng chung trên server
   thì cài riêng hoặc dùng Docker, tool cấu hình địa chỉ + API key qua `appsettings`.
 
