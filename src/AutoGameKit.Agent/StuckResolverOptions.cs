@@ -14,6 +14,12 @@ public sealed record StuckResolverOptions
     public bool ReplayPendingPatterns { get; init; } = true;
 
     /// <summary>
+    /// A Pending pattern replayed this many times (successes + failures) without being reviewed is no longer
+    /// replayed: an unreviewed AI answer should not keep driving the device forever.
+    /// </summary>
+    public int MaxPendingReplays { get; init; } = 5;
+
+    /// <summary>
     /// Script project folder: new pattern screenshots are saved as <c>situations/&lt;id&gt;.png</c> under it and
     /// referenced by that relative path. Null = no image saved.
     /// </summary>

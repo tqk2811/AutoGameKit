@@ -158,6 +158,23 @@ public sealed class QdrantSituationStoreTests : SituationStoreContractTests, IAs
         return _host.Store;
     }
 
+    [Fact]
+    public async Task ExistingCollectionWithOtherDimension_FailsWithAClearError()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ISituationStore store = await CreateStoreAsync();
+        await store.SaveAsync(TestData.Record(TestData.Vector(Dimension, 0)), ct);
+
+        await using QdrantSituationStoreHost other = await QdrantSituationStoreHost.OpenAsync(
+            new QdrantConnectionOptions { Mode = QdrantMode.Local, Local = new QdrantHostOptions { InstallDirectory = await QdrantTestEnvironment.RequireInstallDirectoryAsync(), ProjectDirectory = _project } },
+            new QdrantSituationStoreOptions { Dimension = Dimension * 2, CollectionName = "situations_" + Dimension },
+            _http,
+            cancellationToken: ct);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => other.Store.ListAsync("p1", cancellationToken: ct));
+        Assert.Contains(Dimension + "-dimension", ex.Message);
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_host is not null)

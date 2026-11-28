@@ -191,6 +191,19 @@ public sealed class QdrantSituationStore : ISituationStore
                 foreach (string field in KeywordIndexFields)
                     await _client.CreatePayloadIndexAsync(CollectionName, field, PayloadSchemaType.Keyword, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
+            else
+            {
+                // A collection made for another embedder: fail with the cause instead of a gRPC error on every upsert/search.
+                CollectionInfo info = await _client.GetCollectionInfoAsync(CollectionName, cancellationToken).ConfigureAwait(false);
+                VectorsConfig vectors = info.Config.Params.VectorsConfig;
+                ulong? size = vectors.ConfigCase == VectorsConfig.ConfigOneofCase.Params ? vectors.Params.Size : null;
+                if (size != (ulong)_options.Dimension)
+                {
+                    throw new InvalidOperationException(
+                        $"Qdrant collection '{CollectionName}' holds {(size is null ? "named/multiple vectors" : size + "-dimension vectors")}, "
+                        + $"the store is configured for {_options.Dimension}. Use another collection name or delete that collection.");
+                }
+            }
 
             _collectionReady = true;
         }
