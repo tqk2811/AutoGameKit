@@ -3,10 +3,12 @@
     <Project Path="tests/AutoGameKit.Android.Tests/AutoGameKit.Android.Tests.csproj" />
     <Project Path="tests/AutoGameKit.Core.Tests/AutoGameKit.Core.Tests.csproj" />
     <Project Path="tests/AutoGameKit.Device.Tests/AutoGameKit.Device.Tests.csproj" />
+    <Project Path="tests/AutoGameKit.Vision.Tests/AutoGameKit.Vision.Tests.csproj" />
     <Project Path="tests/AutoGameKit.Windows.Tests/AutoGameKit.Windows.Tests.csproj" />
   </Folder>
   <Project Path="AutoGameKit.Android/AutoGameKit.Android.csproj" />
   <Project Path="AutoGameKit.Core/AutoGameKit.Core.csproj" />
   <Project Path="AutoGameKit.Device/AutoGameKit.Device.csproj" />
+  <Project Path="AutoGameKit.Vision/AutoGameKit.Vision.csproj" />
   <Project Path="AutoGameKit.Windows/AutoGameKit.Windows.csproj" />
 </Solution>
