@@ -584,7 +584,7 @@ public class GraphDocumentTests
     [Fact]
     public async Task Concurrent_EditorAndAgent_AllEditsApplied_ThenAllUndone()
     {
-        GraphDocument document = CreateDocument(options: new GraphDocumentOptions { MaxUndoCount = 10_000 });
+        GraphDocument document = CreateDocument(options: new GraphDocumentOptions { MaxUndoCount = 10_000, MaxHistoryCount = 10_000 });
         string before = Dump(document);
         int events = 0;
         document.Changed += (_, _) => Interlocked.Increment(ref events);
@@ -659,5 +659,123 @@ public class GraphDocumentTests
         public string Description => "throws";
 
         public ProjectModel Apply(ProjectModel project, GraphEditContext context) => throw new InvalidCastException("bug");
+    }
+
+    [Fact]
+    public void ThrowingPlugin_ExecuteUndoRedoRevalidate_DoNotThrow()
+    {
+        CommandRegistry registry = TestRegistry.Create();
+        registry.Register(new ThrowingTestCommand("vendor.bug", inBranches: false));
+        registry.Register(new ThrowingTestCommand("vendor.bug2", inBranches: true));
+        using GraphDocument document = new(DailyGift(), new GraphValidator(registry));
+
+        EditResult added = document.Execute(new AddNodeEdit(GiftModule, Node("bug", "vendor.bug")), Alice);
+        EditResult added2 = document.Execute(new AddNodeEdit(GiftModule, Node("bug2", "vendor.bug2")), Alice);
+
+        Assert.True(added.Applied);
+        Assert.True(added2.Applied);
+        Assert.Equal(2, document.Current.Report.Issues.Count(x => x.Code == IssueCode.CommandValidationFailed));
+        Assert.True(document.Current.Report.HasBlocking);
+        Assert.True(document.Undo(Alice).Applied);
+        Assert.True(document.Redo(Alice).Applied);
+        Assert.Equal(2, document.Revalidate().Report.Issues.Count(x => x.Code == IssueCode.CommandValidationFailed));
+    }
+
+    [Fact]
+    public void Execute_EditThatChangesNothing_IsAppliedWithoutRevisionUndoOrEvent()
+    {
+        GraphDocument document = CreateDocument();
+        ProjectSnapshot before = document.Current;
+        int events = 0;
+        document.Changed += (_, _) => events++;
+        NodePosition same = GiftGraph(document).FindNode("tap")!.Position;
+
+        EditResult result = document.Execute(new MoveNodeEdit(GiftModule, "tap", same), Alice);
+
+        Assert.True(result.Applied);
+        Assert.Null(result.Record);
+        Assert.Same(before, document.Current);
+        Assert.False(document.CanUndo);
+        Assert.Empty(document.History);
+        Assert.False(document.IsDirty);
+        Assert.Equal(0, events);
+    }
+
+    [Fact]
+    public void Execute_MoveBackToTheOriginalPlace_DropsTheUndoStep()
+    {
+        GraphDocument document = CreateDocument();
+        NodePosition origin = GiftGraph(document).FindNode("tap")!.Position;
+
+        document.Execute(new MoveNodeEdit(GiftModule, "tap", new NodePosition(30, 30)), Alice);
+        Assert.Equal(1, document.UndoCount);
+        document.Execute(new MoveNodeEdit(GiftModule, "tap", origin), Alice);
+
+        Assert.Equal(0, document.UndoCount);
+        Assert.False(document.CanUndo);
+        Assert.Equal(origin, GiftGraph(document).FindNode("tap")!.Position);
+        Assert.Equal(2, document.History.Count);
+    }
+
+    [Fact]
+    public void History_KeepsOnlyTheNewestLines()
+    {
+        GraphDocument document = CreateDocument(options: new GraphDocumentOptions { MaxHistoryCount = 3 });
+
+        for (int i = 0; i < 5; i++)
+            document.Execute(new SetNodeTitleEdit(GiftModule, "tap", $"t{i}"), Alice);
+
+        Assert.Equal([3L, 4L, 5L], document.History.Select(x => x.Revision));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CreateDocument(options: new GraphDocumentOptions { MaxHistoryCount = 0 }));
+    }
+
+    [Fact]
+    public async Task Changed_IsRaisedInRevisionOrder_EvenWithConcurrentWriters()
+    {
+        GraphDocument document = CreateDocument();
+        List<long> seen = [];
+        document.Changed += (_, e) =>
+        {
+            lock (seen)
+                seen.Add(e.Revision);
+        };
+
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                document.Execute(new SetNodeTitleEdit(GiftModule, "tap", $"{t}/{i}"), Alice);
+                if (i % 10 == 0)
+                    document.Revalidate();
+            }
+        }, TestContext.Current.CancellationToken)));
+
+        Assert.Equal(seen.Count, document.Current.Revision);
+        Assert.Equal(Enumerable.Range(1, seen.Count).Select(x => (long)x), seen);
+    }
+
+    [Fact]
+    public void Save_ToAnotherFolder_ChecksTemplatesAgainstTheNewFolder()
+    {
+        using TempDirectory withAsset = new();
+        using TempDirectory withoutAsset = new();
+        new ProjectFolder(withAsset.Path).Save(DailyGift());
+        Directory.CreateDirectory(Path.Combine(withAsset.Path, "assets"));
+        File.WriteAllBytes(Path.Combine(withAsset.Path, "assets", "gift.png"), [1]);
+        GraphDocument document = GraphDocument.Open(new ProjectFolder(withAsset.Path), TestRegistry.Create());
+        Assert.DoesNotContain(document.Current.Report.Issues, x => x.Code == IssueCode.AssetNotFound);
+        GraphChangedEventArgs? change = null;
+        document.Changed += (_, e) => change = e;
+
+        ProjectFolder other = new(withoutAsset.Path);
+        document.Save(other);
+
+        Assert.Same(other, document.Folder);
+        Assert.Contains(document.Current.Report.Issues, x => x.Code == IssueCode.AssetNotFound);
+        Assert.Null(change!.Record);
+        Assert.False(document.IsDirty);
+
+        File.WriteAllBytes(Path.Combine(withoutAsset.Path, "assets", "gift.png"), [1]);
+        Assert.DoesNotContain(document.Revalidate().Report.Issues, x => x.Code == IssueCode.AssetNotFound);
     }
 }

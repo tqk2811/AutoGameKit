@@ -93,6 +93,10 @@ public enum IssueCode
     [IssueInfo(IssueSeverity.Warning)]
     AssetNotFound,
 
+    /// <summary>A command definition threw while listing the branches of a node or validating it (plugin bug); the node is not trusted.</summary>
+    [IssueInfo(IssueSeverity.Error, blocking: true)]
+    CommandValidationFailed,
+
     /// <summary>Issue reported by a plugin's own check.</summary>
     [IssueInfo(IssueSeverity.Warning)]
     Custom,

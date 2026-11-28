@@ -21,7 +21,7 @@ namespace AutoGameKit.Graph.Validation;
 /// Validation is split in scopes: the project graph (with the project variables) and each module.
 /// Given the report of an earlier state, a scope is checked again only when its inputs changed,
 /// compared by reference thanks to the immutable model: the module itself (or the project graph),
-/// the project variables, and the names and outputs of all modules. Template existence is not an
+/// the project variables, the project settings, and the names and outputs of all modules. Template existence is not an
 /// input: call validation without a previous report (<c>GraphDocument.Revalidate</c>) after files
 /// change.
 /// </para>
@@ -57,6 +57,7 @@ public sealed class GraphValidator
 
         ScopeValidation projectScope = reusable && previous!.ProjectScope is { } oldProject
             && ReferenceEquals(oldProject.Subject, project.Graph) && oldProject.ProjectVariables == project.Variables
+            && ReferenceEquals(oldProject.ProjectSettings, project.Settings)
                 ? oldProject
                 : ValidateProjectScope(project);
 
@@ -66,6 +67,7 @@ public sealed class GraphValidator
         {
             ScopeValidation scope = reusable && previous!.ModuleScopes.TryGetValue(module.Name, out ScopeValidation? old)
                 && ReferenceEquals(old.Subject, module) && old.ProjectVariables == project.Variables
+                && ReferenceEquals(old.ProjectSettings, project.Settings)
                     ? old
                     : ValidateModuleScope(project, module);
             modules[module.Name] = scope;
@@ -79,7 +81,7 @@ public sealed class GraphValidator
         List<GraphIssue> issues = [];
         CheckVariables(issues, null, project.Variables);
         new Pass(this, project, null, issues).Run();
-        return new ScopeValidation(project.Graph, project.Variables, issues);
+        return new ScopeValidation(project.Graph, project.Variables, project.Settings, issues);
     }
 
     private ScopeValidation ValidateModuleScope(ProjectModel project, ModuleModel module)
@@ -90,7 +92,7 @@ public sealed class GraphValidator
         CheckOutputs(issues, module);
         CheckVariables(issues, module.Name, module.Variables);
         new Pass(this, project, module, issues).Run();
-        return new ScopeValidation(module, project.Variables, issues);
+        return new ScopeValidation(module, project.Variables, project.Settings, issues);
     }
 
     private static void CheckOutputs(List<GraphIssue> issues, ModuleModel module)
@@ -190,11 +192,26 @@ public sealed class GraphValidator
                     Add(IssueCode.NodeNotAllowedHere, $"'{node.Type}' cannot be used in the {(_module is null ? "project" : "module")} graph.", node.Id);
 
                 CheckParameters(node, definition);
-                if (definition.GetBranches(node, _project) is IReadOnlyList<BranchDefinition> branches)
-                    _branches[node.Id] = branches;
+                try
+                {
+                    if (definition.GetBranches(node, _project) is IReadOnlyList<BranchDefinition> branches)
+                        _branches[node.Id] = branches;
+                }
+                catch (Exception ex)
+                {
+                    Add(IssueCode.CommandValidationFailed, $"'{node.Type}' failed to list its branches: {ex.Message}", node.Id);
+                }
 
                 NodeValidationContext context = new() { Project = _project, Module = _module, Node = node };
-                _issues.AddRange(definition.Validate(context));
+                try
+                {
+                    // Enumerate inside the try: a plugin may throw lazily (iterator).
+                    _issues.AddRange(definition.Validate(context).ToList());
+                }
+                catch (Exception ex)
+                {
+                    Add(IssueCode.CommandValidationFailed, $"'{node.Type}' failed to validate the node: {ex.Message}", node.Id);
+                }
             }
         }
 

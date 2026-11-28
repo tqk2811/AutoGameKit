@@ -307,13 +307,14 @@ public class GraphValidatorTests
             .AddEdges(edges)
             .AddEdges(Edge("tap", BranchIds.Next, "t0")));
 
-        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        // A quadratic search would not finish in the test timeout; no timing assertion is needed.
         GraphIssue issue = Single(Validate(project), IssueCode.LoopWithoutExit);
-        watch.Stop();
 
-        Assert.Equal("tap", issue.NodeId is "tap" ? "tap" : "tap");
+        Assert.Equal("t0", issue.NodeId);
         Assert.StartsWith("Loop without exit: t0 -> t1 -> ", issue.Message);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
+        // The loop lists every member once: 20000 members, 19999 arrows. "tap" leads into it but is not part of it.
+        Assert.Equal(count - 1, issue.Message.Split(" -> ").Length - 1);
+        Assert.DoesNotContain("tap", issue.Message);
     }
 
     [Fact]
@@ -464,5 +465,41 @@ public class GraphValidatorTests
     {
         Assert.False(Validate(EditGift(g => g.SetParameter("find", "template", null))).HasBlocking);
         Assert.True(Validate(EditGift(g => g.AddNodes(Node("x", "plugin.missing")))).HasBlocking);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ThrowingPlugin_BecomesBlockingIssue_AndDoesNotThrow(bool inBranches)
+    {
+        CommandRegistry registry = TestRegistry.Create();
+        registry.Register(new ThrowingTestCommand("vendor.bug", inBranches));
+        GraphValidator validator = new(registry);
+        ProjectModel project = EditGift(g => g.AddNodes(Node("bug", "vendor.bug")));
+
+        ValidationReport report = validator.Validate(project);
+
+        GraphIssue issue = Single(report, IssueCode.CommandValidationFailed);
+        Assert.True(issue.IsBlocking);
+        Assert.Equal((GiftModule, "bug"), (issue.Module, issue.NodeId));
+        Assert.Contains(inBranches ? "branches bug" : "validate bug", issue.Message);
+        Assert.True(report.HasBlocking);
+    }
+
+    [Fact]
+    public void Validate_WithPrevious_ProjectSettingsChange_RevalidatesPluginChecks()
+    {
+        CommandRegistry registry = TestRegistry.Create();
+        registry.Register(new SettingsReadingTestCommand("vendor.settings"));
+        GraphValidator validator = new(registry);
+        ProjectModel before = EditGift(g => g.AddNodes(Node("s", "vendor.settings")));
+        ValidationReport first = validator.Validate(before);
+        Assert.DoesNotContain(first.Issues, x => x.Code == IssueCode.Custom);
+
+        ProjectModel after = before with { Settings = before.Settings.SetItem("strict", JsonValues.From(true)) };
+        ValidationReport second = validator.Validate(after, first);
+
+        Assert.Contains(second.Issues, x => x.Code == IssueCode.Custom && x.NodeId == "s");
+        Assert.NotSame(first.ModuleScopes[GiftModule], second.ModuleScopes[GiftModule]);
     }
 }

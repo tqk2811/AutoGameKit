@@ -43,8 +43,9 @@ public interface ICommandDefinition
 
     /// <summary>
     /// Command-specific checks, run after the generic ones (parameter kinds, branches, required values).
-    /// The result may only depend on the node, its module, the project variables and the names and
-    /// outputs of the modules: the validator reuses it while those do not change.
+    /// The result may only depend on the node, its module, the project variables, the project
+    /// settings and the names and outputs of the modules: the validator reuses it while those do not
+    /// change. A definition that throws gets a blocking <c>CommandValidationFailed</c> issue.
     /// </summary>
     IEnumerable<GraphIssue> Validate(NodeValidationContext context) => [];
 }

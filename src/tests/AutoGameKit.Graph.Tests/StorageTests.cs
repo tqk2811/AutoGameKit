@@ -104,23 +104,69 @@ public class StorageTests
     }
 
     [Fact]
-    public void Folder_LeftoverTempFiles_AreDeletedOnLoadAndSave()
+    public void Folder_StaleTempFiles_AreDeletedOnLoadAndSave()
     {
         using TempDirectory temp = new();
         ProjectFolder folder = new(temp.Path);
         folder.Save(DailyGift());
         string moduleTemp = Path.Combine(temp.Path, "modules", "Nhận quà.json.tmp");
         string projectTemp = Path.Combine(temp.Path, "project.json.tmp");
+        string orphanTemp = Path.Combine(temp.Path, "modules", "Mới.json.tmp");
         File.WriteAllText(moduleTemp, "{ half");
         File.WriteAllText(projectTemp, "{ half");
+        File.WriteAllText(orphanTemp, "{ half");
+        DateTime old = new(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(moduleTemp, old);
+        File.SetLastWriteTimeUtc(projectTemp, old);
 
         Assert.Equal(2, folder.Load().Modules.Count);
         Assert.False(File.Exists(moduleTemp));
         Assert.False(File.Exists(projectTemp));
+        Assert.False(File.Exists(orphanTemp));
+        Assert.Empty(folder.KeptTempFiles);
 
         File.WriteAllText(moduleTemp, "{ half");
         folder.Save(DailyGift());
         Assert.False(File.Exists(moduleTemp));
+    }
+
+    [Fact]
+    public void Folder_TempFileNewerThanItsTarget_IsKeptOnLoadAndReported()
+    {
+        using TempDirectory temp = new();
+        ProjectFolder folder = new(temp.Path);
+        folder.Save(DailyGift());
+        string projectTemp = Path.Combine(temp.Path, "project.json.tmp");
+        File.WriteAllText(projectTemp, "{ newer work");
+        File.SetLastWriteTimeUtc(Path.Combine(temp.Path, "project.json"), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        Assert.Equal(2, folder.Load().Modules.Count);
+
+        Assert.True(File.Exists(projectTemp));
+        Assert.Equal([projectTemp], folder.KeptTempFiles);
+
+        folder.Save(DailyGift());
+        Assert.False(File.Exists(projectTemp));
+    }
+
+    [Fact]
+    public void Folder_Save_FailureWhileMoving_KeepsProjectFileOldAndLeavesNoTempFiles()
+    {
+        using TempDirectory temp = new();
+        ProjectFolder folder = new(temp.Path);
+        ProjectModel project = DailyGift();
+        folder.Save(project);
+        string projectJson = File.ReadAllText(Path.Combine(temp.Path, "project.json"));
+        string gift = Path.Combine(temp.Path, "modules", "Nhận quà.json");
+        ProjectModel changed = project with { Description = "changed" };
+        changed = changed.EditModule(GiftModule, m => m with { Description = "changed" });
+        // A locked target makes moving the module file fail; the project file would be moved after it.
+        using FileStream locked = new(gift, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        Assert.ThrowsAny<Exception>(() => folder.Save(changed));
+
+        Assert.Equal(projectJson, File.ReadAllText(Path.Combine(temp.Path, "project.json")));
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.tmp", SearchOption.AllDirectories));
     }
 
     [Fact]

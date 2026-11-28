@@ -49,6 +49,13 @@ public sealed class ProjectFolder
 
     public bool Exists => File.Exists(ProjectFilePath);
 
+    /// <summary>
+    /// Temp files the last <see cref="Load"/> kept because they are newer than the file they would
+    /// replace: they may hold the work of a save that crashed after the first file was moved in
+    /// place. Empty when there were none. The next <see cref="Save"/> overwrites them.
+    /// </summary>
+    public IReadOnlyList<string> KeptTempFiles { get; private set; } = [];
+
     public string GetModuleFilePath(string moduleName)
     {
         if (!ModuleNames.IsValid(moduleName))
@@ -58,14 +65,15 @@ public sealed class ProjectFolder
 
     /// <summary>
     /// Reads <c>project.json</c> and every <c>modules/*.json</c>. Temp files left by a save that
-    /// was interrupted are deleted first: the files they would have replaced are still complete.
+    /// was interrupted are handled first, see <see cref="DeleteTempFiles"/>; the ones kept are
+    /// listed in <see cref="KeptTempFiles"/>.
     /// </summary>
     /// <exception cref="GraphFormatException">A file cannot be read.</exception>
     public ProjectModel Load()
     {
         if (!Exists)
             throw new FileNotFoundException("Project file not found.", ProjectFilePath);
-        DeleteTempFiles();
+        KeptTempFiles = DeleteTempFiles();
 
         ProjectModel project = GraphJson.DeserializeProject(File.ReadAllText(ProjectFilePath, _utf8NoBom), ProjectFilePath);
         if (!Directory.Exists(ModulesDirectory))
@@ -92,8 +100,10 @@ public sealed class ProjectFolder
     /// <list type="number">
     /// <item>Every changed file is written to a temp file first, so a failure while serializing or
     /// writing (disk full...) leaves every project file as it was.</item>
-    /// <item>The temp files are then moved in place one after the other. A crash in this short step
-    /// can leave some files new and some old, but never a half written file.</item>
+    /// <item>The temp files are then moved in place one after the other, module files first and
+    /// <c>project.json</c> last, so the project file is the commit point. A crash in this short step
+    /// can leave some files new and some old, but never a half written file; a move that fails
+    /// removes the temp files still waiting.</item>
     /// <item>Module files of removed modules are deleted last, so a failure never loses a module that
     /// is still in the project.</item>
     /// </list>
@@ -118,7 +128,7 @@ public sealed class ProjectFolder
         if (!File.Exists(gitIgnorePath))
             File.WriteAllText(gitIgnorePath, GitIgnoreTemplate, _utf8NoBom);
 
-        DeleteTempFiles();
+        DeleteAllTempFiles();
 
         // Names as stored on disk; a case-insensitive file system may hold "login.json" for "Login".
         List<string> existing = ListModuleFiles();
@@ -126,7 +136,6 @@ public sealed class ProjectFolder
         List<PendingFile> pending = [];
         try
         {
-            AddIfChanged(pending, ProjectFilePath, GraphJson.SerializeProject(project), null);
             foreach (ModuleModel module in project.Modules.Values)
             {
                 string fileName = module.Name + ModuleFileExtension;
@@ -137,6 +146,8 @@ public sealed class ProjectFolder
                     : existing.FirstOrDefault(x => string.Equals(x, fileName, StringComparison.OrdinalIgnoreCase));
                 AddIfChanged(pending, GetModuleFilePath(module.Name), GraphJson.SerializeModule(module), wrongCase);
             }
+            // Last, so it is moved last: the project file is the commit point of the save.
+            AddIfChanged(pending, ProjectFilePath, GraphJson.SerializeProject(project), null);
         }
         catch
         {
@@ -145,12 +156,33 @@ public sealed class ProjectFolder
             throw;
         }
 
-        foreach (PendingFile file in pending)
+        try
         {
-            if (file.WrongCaseName is not null)
-                File.Move(Path.Combine(ModulesDirectory, file.WrongCaseName), file.Path);
-            if (file.Content is not null)
-                File.Move(file.TempPath, file.Path, overwrite: true);
+            foreach (PendingFile file in pending)
+            {
+                if (file.WrongCaseName is not null)
+                    File.Move(Path.Combine(ModulesDirectory, file.WrongCaseName), file.Path);
+                if (file.Content is not null)
+                    File.Move(file.TempPath, file.Path, overwrite: true);
+            }
+        }
+        catch
+        {
+            // Files already moved stay; the rest must not be left as temp files of this save.
+            foreach (PendingFile file in pending)
+            {
+                try
+                {
+                    File.Delete(file.TempPath);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+            throw;
         }
 
         List<string> after = ListModuleFiles();
@@ -169,8 +201,35 @@ public sealed class ProjectFolder
         }
     }
 
-    /// <summary>Deletes <c>*.tmp</c> files a save left behind in the project and modules folders.</summary>
-    public void DeleteTempFiles()
+    /// <summary>
+    /// Cleans up the <c>*.tmp</c> files a save left behind in the project and modules folders.
+    /// A temp file older than (or as old as) the file it would replace is stale and deleted, and so
+    /// is one whose target does not exist (a new file never moved in place). A temp file newer than
+    /// its target is kept: the save that wrote it may have crashed half way and it can hold work
+    /// not yet in the target.
+    /// </summary>
+    /// <returns>Paths of the temp files that were kept.</returns>
+    public IReadOnlyList<string> DeleteTempFiles()
+    {
+        List<string> kept = [];
+        foreach (string directory in (string[])[RootPath, ModulesDirectory])
+        {
+            if (!Directory.Exists(directory))
+                continue;
+            foreach (string path in Directory.EnumerateFiles(directory, "*" + ModuleFileExtension + TempFileSuffix))
+            {
+                string target = path[..^TempFileSuffix.Length];
+                if (File.Exists(target) && File.GetLastWriteTimeUtc(path) > File.GetLastWriteTimeUtc(target))
+                    kept.Add(path);
+                else
+                    File.Delete(path);
+            }
+        }
+        return kept;
+    }
+
+    // A save is about to write its own temp files and replace the targets, so older temp files go.
+    private void DeleteAllTempFiles()
     {
         foreach (string directory in (string[])[RootPath, ModulesDirectory])
         {
