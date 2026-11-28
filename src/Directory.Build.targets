@@ -1,0 +1,8 @@
+<Project>
+	<!-- Release builds must not leak the build machine path, repo URL or commit hash. -->
+	<PropertyGroup Condition="$(Configuration.Contains('Release'))">
+		<DebugType>portable</DebugType>
+		<EnableSourceLink>false</EnableSourceLink>
+		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+	</PropertyGroup>
+</Project>

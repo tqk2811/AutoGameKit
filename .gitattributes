@@ -1,0 +1,17 @@
+* text=auto eol=crlf
+*.sh text eol=lf
+*.bash text eol=lf
+Dockerfile text eol=lf
+Makefile text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.bmp binary
+*.gif binary
+*.ico binary
+*.dll binary
+*.exe binary
+*.jar binary
+*.onnx binary
+*.snapshot binary

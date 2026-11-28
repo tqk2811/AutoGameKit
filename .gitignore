@@ -1,0 +1,25 @@
+# Build output
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+*.user
+*.suo
+.vs/
+.vscode/
+*.binlog
+TestResults/
+
+# Local machine build settings (not shared)
+Directory.Build.rsp
+
+# Qdrant data (local mode, per project) and the downloaded binary
+qdrant/
+!**/snapshots/
+src/tools/qdrant/
+
+# Rider / misc
+.idea/
+*.DotSettings.user
