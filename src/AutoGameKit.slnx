@@ -18,4 +18,5 @@
   <Project Path="AutoGameKit.Graph/AutoGameKit.Graph.csproj" />
   <Project Path="AutoGameKit.Windows/AutoGameKit.Windows.csproj" />
   <Project Path="AutoGameKit.Qdrant.Hosting/AutoGameKit.Qdrant.Hosting.csproj" />
+  <Project Path="AutoGameKit.Agent/AutoGameKit.Agent.csproj" />
 </Solution>
