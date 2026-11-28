@@ -3,34 +3,43 @@ using System.Drawing;
 using System.Text.Json;
 using AutoGameKit.Vision.Models;
 using Emgu.CV;
-using Emgu.CV.CvEnum;
 using Emgu.CV.Structure;
 
 namespace AutoGameKit.Vision;
 
 /// <summary>
 /// Loads template images from a project folder (<c>assets/</c>) and their crop metadata (<c>crops/</c>),
-/// and caches them, including the resized copies made for other screen resolutions.
+/// and caches them, including the resized / grayscale copies made for other screen resolutions.
 /// <para>
 /// Thread-safe: devices running in parallel share one store; each image is loaded once.
-/// Cached images are read-only, so callers must not modify what they get.
+/// Searches use images through leases, so <see cref="Invalidate"/> and <see cref="Dispose"/> may run while
+/// searches are in progress: an image leaves the cache at once but is disposed only after its last search ends.
 /// </para>
 /// </summary>
-public sealed class TemplateStore : IDisposable
+public sealed partial class TemplateStore : IDisposable
 {
+    /// <summary>Default for the number of derived copies kept per template.</summary>
+    public const int DefaultMaxVariantsPerTemplate = 8;
+
     private static readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
 
-    private readonly ConcurrentDictionary<string, Lazy<Image<Bgr, byte>>> _images = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Lazy<CropMetadata?>> _crops = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, TemplateEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CropMetadata> _crops = new(StringComparer.OrdinalIgnoreCase);
+    private readonly int _maxVariantsPerTemplate;
     private volatile bool _disposed;
 
     /// <param name="projectDirectory">Script project folder containing <c>assets/</c> and <c>crops/</c>.</param>
-    public TemplateStore(string projectDirectory)
+    /// <param name="maxVariantsPerTemplate">
+    /// Derived copies (other sizes, grayscale) kept per template; the least recently used one is dropped beyond it.
+    /// </param>
+    public TemplateStore(string projectDirectory, int maxVariantsPerTemplate = DefaultMaxVariantsPerTemplate)
     {
         ArgumentException.ThrowIfNullOrEmpty(projectDirectory);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxVariantsPerTemplate);
         string root = Path.GetFullPath(projectDirectory);
         AssetsDirectory = Path.Combine(root, "assets");
         CropsDirectory = Path.Combine(root, "crops");
+        _maxVariantsPerTemplate = maxVariantsPerTemplate;
     }
 
     /// <summary>Folder holding template images.</summary>
@@ -39,57 +48,87 @@ public sealed class TemplateStore : IDisposable
     /// <summary>Folder holding crop metadata and the original screenshots.</summary>
     public string CropsDirectory { get; }
 
-    /// <summary>Crop metadata of a template, or null when <c>crops/&lt;path&gt;.json</c> does not exist.</summary>
+    /// <summary>
+    /// Crop metadata of a template, or null when <c>crops/&lt;path&gt;.json</c> does not exist.
+    /// Only found metadata is cached: a file created later is read on the next call.
+    /// </summary>
     public CropMetadata? GetCropMetadata(string templatePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         string jsonPath = ResolveUnder(CropsDirectory, templatePath + ".json");
-        return _crops.GetOrAdd(jsonPath, p => new Lazy<CropMetadata?>(() => LoadCrop(p))).Value;
+        if (_crops.TryGetValue(jsonPath, out CropMetadata? cached))
+            return cached;
+        CropMetadata? loaded = LoadCrop(jsonPath);
+        return loaded is null ? null : _crops.GetOrAdd(jsonPath, loaded);
     }
 
     /// <summary>
     /// Removes a template (all sizes) and its crop metadata from the cache, e.g. after the Editor re-cropped it.
-    /// Call it only while no search uses the template: the removed images are disposed.
+    /// Safe while searches use the template: they finish on the old image, which is disposed afterwards.
     /// </summary>
     public void Invalidate(string templatePath)
     {
         string imagePath = ResolveUnder(AssetsDirectory, templatePath);
-        foreach (string key in _images.Keys.Where(k => k.StartsWith(imagePath + "|", StringComparison.OrdinalIgnoreCase)))
-        {
-            if (_images.TryRemove(key, out Lazy<Image<Bgr, byte>>? removed) && removed.IsValueCreated)
-                removed.Value.Dispose();
-        }
+        if (_entries.TryRemove(imagePath, out TemplateEntry? removed))
+            removed.Close();
         _crops.TryRemove(ResolveUnder(CropsDirectory, templatePath + ".json"), out _);
     }
 
     /// <summary>Original size of a template image.</summary>
-    internal Size GetSize(string templatePath) => GetImage(templatePath, null).Size;
-
-    /// <summary>Template image, resized to <paramref name="size"/> when given. Shared: do not modify or dispose.</summary>
-    internal Image<Bgr, byte> GetImage(string templatePath, Size? size)
+    internal Size GetSize(string templatePath)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         string imagePath = ResolveUnder(AssetsDirectory, templatePath);
-        Image<Bgr, byte> original = _images.GetOrAdd(imagePath + "|", _ => new Lazy<Image<Bgr, byte>>(() => LoadImage(imagePath))).Value;
-        if (size is not { } target || target == original.Size)
-            return original;
-
-        string key = $"{imagePath}|{target.Width}x{target.Height}";
-        return _images.GetOrAdd(key, _ => new Lazy<Image<Bgr, byte>>(() => original.Resize(target.Width, target.Height, Inter.Area))).Value;
+        while (true)
+        {
+            if (GetEntry(imagePath).TryGetSize() is { } size)
+                return size;
+        }
     }
+
+    /// <summary>
+    /// Lease on the template image at <paramref name="size"/>, in grayscale when <paramref name="gray"/>.
+    /// The image is <see cref="Image{TColor, TDepth}"/> of <see cref="Bgr"/> or <see cref="Gray"/> bytes.
+    /// Dispose the lease when the search is done; never modify the image.
+    /// </summary>
+    internal TemplateLease Acquire(string templatePath, Size size, bool gray)
+    {
+        string imagePath = ResolveUnder(AssetsDirectory, templatePath);
+        while (true)
+        {
+            // Null: the entry was invalidated between the lookup and the lease; the next lookup gets a fresh one.
+            if (GetEntry(imagePath).TryAcquire(new VariantKey(size, gray)) is { } lease)
+                return lease;
+        }
+    }
+
+    /// <summary>Number of derived copies cached for a template (tests).</summary>
+    internal int GetVariantCount(string templatePath)
+        => _entries.TryGetValue(ResolveUnder(AssetsDirectory, templatePath), out TemplateEntry? entry) ? entry.VariantCount : 0;
 
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
-        foreach (Lazy<Image<Bgr, byte>> image in _images.Values)
+        foreach (string key in _entries.Keys)
         {
-            if (image.IsValueCreated)
-                image.Value.Dispose();
+            if (_entries.TryRemove(key, out TemplateEntry? entry))
+                entry.Close();
         }
-        _images.Clear();
         _crops.Clear();
+    }
+
+    private TemplateEntry GetEntry(string imagePath)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        TemplateEntry entry = _entries.GetOrAdd(imagePath, p => new TemplateEntry(p, _maxVariantsPerTemplate));
+        if (_disposed)
+        {
+            // Added after Dispose emptied the cache: do not leak it.
+            entry.Close();
+            ObjectDisposedException.ThrowIf(true, this);
+        }
+        return entry;
     }
 
     private static Image<Bgr, byte> LoadImage(string fullPath)

@@ -12,6 +12,7 @@
 	<ItemGroup>
 		<PackageReference Include="TqkLibrary.Automation.Images" Version="1.0.5" />
 		<PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.8" />
 	</ItemGroup>
 
 	<ItemGroup>

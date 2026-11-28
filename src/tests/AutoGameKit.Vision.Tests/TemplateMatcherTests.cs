@@ -30,6 +30,7 @@ public sealed class TemplateMatcherTests : IDisposable
         Assert.Equal(crop, result.Bounds);
         Assert.Equal(new Point(120, 76), result.Center);
         Assert.True(result.Score > 0.99, $"score {result.Score}");
+        Assert.InRange(result.Score, 0, 1);
     }
 
     [Fact]
@@ -73,6 +74,7 @@ public sealed class TemplateMatcherTests : IDisposable
 
         Assert.Equal(places.OrderBy(p => p.X), results.Select(r => r.Bounds.Location).OrderBy(p => p.X));
         Assert.Equal(results.OrderByDescending(r => r.Score), results);
+        Assert.All(results, r => Assert.InRange(r.Score, 0, 1));
         Assert.Single(_matcher.FindAll(image, new TemplateImage { Path = "icon.png" }, maxResults: 1));
     }
 

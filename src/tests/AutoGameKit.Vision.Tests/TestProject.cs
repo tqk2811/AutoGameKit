@@ -7,12 +7,12 @@ namespace AutoGameKit.Vision.Tests;
 /// <summary>A throw-away script project folder with <c>assets/</c> and <c>crops/</c>, plus image helpers.</summary>
 internal sealed class TestProject : IDisposable
 {
-    public TestProject()
+    public TestProject(int maxVariantsPerTemplate = TemplateStore.DefaultMaxVariantsPerTemplate)
     {
         Directory = Path.Combine(Path.GetTempPath(), "AutoGameKit.Vision.Tests", Guid.NewGuid().ToString("N"));
         System.IO.Directory.CreateDirectory(Path.Combine(Directory, "assets"));
         System.IO.Directory.CreateDirectory(Path.Combine(Directory, "crops"));
-        Store = new TemplateStore(Directory);
+        Store = new TemplateStore(Directory, maxVariantsPerTemplate);
     }
 
     public string Directory { get; }

@@ -1,8 +1,13 @@
+using System.Collections.Concurrent;
 using System.Drawing;
+using AutoGameKit.Vision.Enums;
 using AutoGameKit.Vision.Interfaces;
 using AutoGameKit.Vision.Models;
 using Emgu.CV;
+using Emgu.CV.CvEnum;
 using Emgu.CV.Structure;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using TqkLibrary.Automation.Images;
 
 namespace AutoGameKit.Vision;
@@ -20,13 +25,33 @@ public sealed class TemplateMatcher : ITemplateMatcher
     /// <summary>Two results overlapping more than this (intersection over union) are the same hit.</summary>
     private const double _overlapLimit = 0.3;
 
+    /// <summary>Aspect ratios differing by more than this (relative) are logged: the template may not match.</summary>
+    private const double _aspectTolerance = 0.02;
+
+    /// <summary>Coarse matching on downscaled images scores lower: candidates are kept from threshold minus this.</summary>
+    private const double _coarseThresholdMargin = 0.2;
+
+    /// <summary>Below this side length (coarse pixels) a coarse search is meaningless and is skipped.</summary>
+    private const int _minCoarseSide = 8;
+
+    /// <summary>Coarse candidates refined by <see cref="Find"/>.</summary>
+    private const int _coarseCandidatesForFind = 4;
+
+    /// <summary>Upper bound of coarse candidates refined by <see cref="FindAll"/>.</summary>
+    private const int _maxCoarseCandidates = 256;
+
     private static readonly IReadOnlyList<double> _defaultScaleSteps = [1.0];
 
     private readonly TemplateStore _store;
+    private readonly ILogger _logger;
+    private readonly ConcurrentDictionary<(string Path, Size Source, Size Screen), byte> _aspectWarnings = new();
 
-    public TemplateMatcher(TemplateStore store)
+    /// <param name="store">Shared template cache; not disposed by the matcher.</param>
+    /// <param name="logger">Receives warnings (e.g. aspect ratio mismatch); null logs nothing.</param>
+    public TemplateMatcher(TemplateStore store, ILogger<TemplateMatcher>? logger = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _logger = (ILogger?)logger ?? NullLogger.Instance;
     }
 
     public MatchResult? Find(SearchImage image, TemplateImage template)
@@ -42,10 +67,19 @@ public sealed class TemplateMatcher : ITemplateMatcher
     {
         ArgumentNullException.ThrowIfNull(image);
         ArgumentNullException.ThrowIfNull(template);
+        if (template.Threshold is < 0 or > 1)
+            throw new ArgumentOutOfRangeException(nameof(template), template.Threshold, "Threshold must be in [0, 1].");
+        if (template.CoarseFactor is { } f && f is <= 0 or >= 1)
+            throw new ArgumentOutOfRangeException(nameof(template), f, "CoarseFactor must be in (0, 1).");
 
         Size? source = template.SourceResolution ?? _store.GetCropMetadata(template.Path)?.SourceResolution;
         double scaleX = source is { } sx ? (double)image.Size.Width / sx.Width : 1.0;
         double scaleY = source is { } sy ? (double)image.Size.Height / sy.Height : 1.0;
+        if (source is { } src)
+            WarnOnAspectMismatch(template.Path, src, image.Size, scaleX, scaleY);
+        // Positions follow each axis; the template size follows the scale mode.
+        double uniform = Math.Min(scaleX, scaleY);
+        (double sizeX, double sizeY) = template.ScaleMode == ScaleMode.Stretch ? (scaleX, scaleY) : (uniform, uniform);
 
         Rectangle region = GetRegion(image.Size, template.SearchRegion, scaleX, scaleY);
         if (region.Width <= 0 || region.Height <= 0)
@@ -53,25 +87,113 @@ public sealed class TemplateMatcher : ITemplateMatcher
 
         Size originalSize = _store.GetSize(template.Path);
         List<MatchResult> candidates = [];
-        // A view on the shared image: no copy and no ROI change, so parallel searches do not interfere.
-        using Image<Bgr, byte> view = image.Image.GetSubRect(region);
+        CvArray<byte> screen = template.Grayscale ? image.Gray : image.Image;
         foreach (double step in template.ScaleSteps ?? _defaultScaleSteps)
         {
             Size size = new(
-                (int)Math.Round(originalSize.Width * scaleX * step),
-                (int)Math.Round(originalSize.Height * scaleY * step));
+                (int)Math.Round(originalSize.Width * sizeX * step),
+                (int)Math.Round(originalSize.Height * sizeY * step));
             if (size.Width < 1 || size.Height < 1 || size.Width > region.Width || size.Height > region.Height)
                 continue;
 
-            Image<Bgr, byte> scaled = _store.GetImage(template.Path, size);
-            foreach (OpenCvFindResult hit in OpenCvHelper.FindTemplates(view, scaled, template.Threshold, findAll))
+            using TemplateLease scaled = _store.Acquire(template.Path, size, template.Grayscale);
+            bool coarse = template.CoarseFactor is { } factor && Math.Min(size.Width, size.Height) * factor >= _minCoarseSide;
+            IEnumerable<Rectangle> areas = coarse
+                ? CoarseCandidates(image, template, region, size, template.CoarseFactor!.Value,
+                    findAll ? Math.Min(maxResults, _maxCoarseCandidates) : _coarseCandidatesForFind)
+                : [region];
+            foreach (Rectangle area in areas)
             {
-                // OpenCvHelper reports the center as location + size / 2.
-                Point location = new(hit.Point.X - size.Width / 2 + region.X, hit.Point.Y - size.Height / 2 + region.Y);
-                candidates.Add(new MatchResult(new Rectangle(location, size), hit.Percent, (double)size.Width / originalSize.Width));
+                // A coarse area holds one candidate; the full region may hold many.
+                foreach (OpenCvFindResult hit in Match(screen, area, scaled.Image, template.Threshold, findAll && !coarse))
+                {
+                    // OpenCvHelper.Point is the CENTER: top-left + size / 2 (integer division), score in [-1, 1].
+                    Point location = new(hit.Point.X - size.Width / 2 + area.X, hit.Point.Y - size.Height / 2 + area.Y);
+                    candidates.Add(new MatchResult(new Rectangle(location, size), Math.Clamp(hit.Percent, 0, 1), (double)size.Width / originalSize.Width));
+                }
             }
         }
         return SuppressOverlaps(candidates, maxResults);
+    }
+
+    /// <summary>
+    /// Full-size areas worth refining: peaks of a match on the downscaled screen and template,
+    /// each grown by the rounding error of the coarse level.
+    /// </summary>
+    private List<Rectangle> CoarseCandidates(SearchImage image, TemplateImage template, Rectangle region, Size size, double factor, int maxCandidates)
+    {
+        CvArray<byte> small = image.GetScaled(factor, template.Grayscale);
+        Rectangle coarseRegion = Rectangle.Intersect(new Rectangle(Point.Empty, small.Size), Rectangle.FromLTRB(
+            (int)Math.Floor(region.Left * factor), (int)Math.Floor(region.Top * factor),
+            (int)Math.Ceiling(region.Right * factor), (int)Math.Ceiling(region.Bottom * factor)));
+        Size coarseSize = new(Math.Max(1, (int)Math.Round(size.Width * factor)), Math.Max(1, (int)Math.Round(size.Height * factor)));
+        if (coarseSize.Width > coarseRegion.Width || coarseSize.Height > coarseRegion.Height)
+            return [region];
+
+        using TemplateLease coarseTemplate = _store.Acquire(template.Path, coarseSize, template.Grayscale);
+        using Mat view = new(AsMat(small), coarseRegion);
+        using Mat map = new();
+        CvInvoke.MatchTemplate(view, AsMat(coarseTemplate.Image), map, TemplateMatchingType.CcoeffNormed);
+
+        double minScore = Math.Max(0, template.Threshold - _coarseThresholdMargin);
+        int pad = (int)Math.Ceiling(1 / factor) + _regionMargin;
+        List<Rectangle> areas = [];
+        for (int i = 0; i < maxCandidates; i++)
+        {
+            double minValue = 0, maxValue = 0;
+            Point minLocation = default, maxLocation = default;
+            CvInvoke.MinMaxLoc(map, ref minValue, ref maxValue, ref minLocation, ref maxLocation);
+            if (maxValue < minScore)
+                break;
+            int x = (int)Math.Round((coarseRegion.X + maxLocation.X) / factor);
+            int y = (int)Math.Round((coarseRegion.Y + maxLocation.Y) / factor);
+            areas.Add(Rectangle.Intersect(region, new Rectangle(x - pad, y - pad, size.Width + 2 * pad, size.Height + 2 * pad)));
+            // Blank the neighbourhood of this peak so the next one is another place.
+            Rectangle blank = Rectangle.Intersect(new Rectangle(Point.Empty, map.Size),
+                new Rectangle(maxLocation.X - coarseSize.Width / 2, maxLocation.Y - coarseSize.Height / 2, coarseSize.Width, coarseSize.Height));
+            using Mat peak = new(map, blank);
+            peak.SetTo(new MCvScalar(-2));
+        }
+        return areas;
+    }
+
+    /// <summary>Runs the library matcher on a view of <paramref name="area"/> (no copy, no ROI change on the shared image).</summary>
+    private static IReadOnlyList<OpenCvFindResult> Match(CvArray<byte> screen, Rectangle area, CvArray<byte> template, double threshold, bool findAll)
+    {
+        if (area.Width <= 0 || area.Height <= 0 || template.Size.Width > area.Width || template.Size.Height > area.Height)
+            return [];
+        switch (screen)
+        {
+            case Image<Bgr, byte> bgr:
+            {
+                using Image<Bgr, byte> view = bgr.GetSubRect(area);
+                return OpenCvHelper.FindTemplates(view, (Image<Bgr, byte>)template, threshold, findAll);
+            }
+            case Image<Gray, byte> gray:
+            {
+                using Image<Gray, byte> view = gray.GetSubRect(area);
+                return OpenCvHelper.FindTemplates(view, (Image<Gray, byte>)template, threshold, findAll);
+            }
+            default:
+                throw new NotSupportedException($"Unsupported image type {screen.GetType()}.");
+        }
+    }
+
+    /// <summary>The image's own Mat header (shares the pixels; owned by the image, do not dispose).</summary>
+    private static Mat AsMat(CvArray<byte> image) => image switch
+    {
+        Image<Bgr, byte> bgr => bgr.Mat,
+        Image<Gray, byte> gray => gray.Mat,
+        _ => throw new NotSupportedException($"Unsupported image type {image.GetType()}."),
+    };
+
+    private void WarnOnAspectMismatch(string path, Size source, Size screen, double scaleX, double scaleY)
+    {
+        if (Math.Abs(scaleX / scaleY - 1) <= _aspectTolerance || !_aspectWarnings.TryAdd((path, source, screen), 0))
+            return;
+        _logger.LogWarning(
+            "Template '{Path}' was cropped at {SourceWidth}x{SourceHeight} but the screen is {Width}x{Height} (different aspect ratio); matching may need ScaleSteps or another ScaleMode.",
+            path, source.Width, source.Height, screen.Width, screen.Height);
     }
 
     private static Rectangle GetRegion(Size imageSize, Rectangle? searchRegion, double scaleX, double scaleY)

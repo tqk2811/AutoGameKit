@@ -1,4 +1,5 @@
 using System.Drawing;
+using AutoGameKit.Vision.Enums;
 
 namespace AutoGameKit.Vision.Models;
 
@@ -30,4 +31,20 @@ public sealed record TemplateImage
     /// UI that does not scale exactly with the screen. Null tries only <c>1.0</c>.
     /// </summary>
     public IReadOnlyList<double>? ScaleSteps { get; init; }
+
+    /// <summary>How the template is resized when the screen resolution differs from <see cref="SourceResolution"/>.</summary>
+    public ScaleMode ScaleMode { get; init; } = ScaleMode.Uniform;
+
+    /// <summary>
+    /// Match on grayscale copies (about 3x less work). Faster, but colors that differ only in hue look alike:
+    /// keep false when the template must tell such colors apart.
+    /// </summary>
+    public bool Grayscale { get; init; }
+
+    /// <summary>
+    /// Coarse-to-fine search: first match screen and template downscaled by this factor (0 &lt; f &lt; 1, e.g. 0.5),
+    /// then refine each candidate at full size around its position. Much faster on large screens; templates
+    /// smaller than a few pixels at the coarse size are searched at full size. Null searches at full size only.
+    /// </summary>
+    public double? CoarseFactor { get; init; }
 }
