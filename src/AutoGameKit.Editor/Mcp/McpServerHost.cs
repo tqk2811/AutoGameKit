@@ -19,6 +19,9 @@ namespace AutoGameKit.Editor.Mcp;
 /// <list type="bullet">
 /// <item>Listens on localhost by default; any other address requires an API key, checked on every request
 /// (<c>Authorization: Bearer &lt;key&gt;</c> or <c>X-Api-Key</c>). A key set for localhost is checked too.</item>
+/// <item>On loopback, requests whose <c>Host</c> is not a loopback name, or whose <c>Origin</c> (when sent) is not a
+/// loopback origin, get 403: a web page cannot reach the server through DNS rebinding. ModelContextProtocol.AspNetCore
+/// 2.4.0 does not check either header itself. A missing <c>Origin</c> is allowed (CLI clients do not send it).</item>
 /// <item>Owns the web host it starts; does not own the session or the run controller.</item>
 /// </list>
 /// </summary>
@@ -81,6 +84,18 @@ public sealed class McpServerHost : IAsyncDisposable
         }
 
         WebApplication app = builder.Build();
+        if (loopback)
+        {
+            app.Use(async (context, next) =>
+            {
+                if (!IsLoopbackRequest(context.Request))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+                await next(context);
+            });
+        }
         if (!string.IsNullOrWhiteSpace(apiKey))
         {
             byte[] expected = Encoding.UTF8.GetBytes(apiKey);
@@ -128,6 +143,29 @@ public sealed class McpServerHost : IAsyncDisposable
     }
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+
+    /// <summary>Host is localhost / 127.0.0.1 / [::1] (any port) and Origin, when present, is a loopback http(s) origin.</summary>
+    internal static bool IsLoopbackRequest(HttpRequest request)
+    {
+        if (!IsLoopbackHostName(request.Host.Host))
+            return false;
+        string? origin = request.Headers.Origin.FirstOrDefault();
+        if (origin is null)
+            return true;
+        return Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            && IsLoopbackHostName(uri.Host);
+    }
+
+    private static bool IsLoopbackHostName(string? host)
+    {
+        if (string.IsNullOrEmpty(host))
+            return false;
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        string bare = host.StartsWith('[') && host.EndsWith(']') ? host[1..^1] : host;
+        return IPAddress.TryParse(bare, out IPAddress? ip) && IPAddress.IsLoopback(ip);
+    }
 
     private static bool HasKey(HttpRequest request, byte[] expected)
     {

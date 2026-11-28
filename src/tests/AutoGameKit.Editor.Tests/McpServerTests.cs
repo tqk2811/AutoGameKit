@@ -129,6 +129,47 @@ public sealed class McpServerTests
         Assert.Equal("Test project", project.GetProperty("name").GetString());
     }
 
+    [Theory]
+    [InlineData("evil.example", null, HttpStatusCode.Forbidden)]
+    [InlineData("localhost.evil.example", null, HttpStatusCode.Forbidden)]
+    [InlineData(null, "http://evil.example", HttpStatusCode.Forbidden)]
+    [InlineData(null, "null", HttpStatusCode.Forbidden)]
+    [InlineData("localhost", "http://localhost:3000", null)]
+    [InlineData("[::1]", "http://127.0.0.1", null)]
+    [InlineData(null, null, null)]
+    public async Task Loopback_RejectsForeignHostOrOrigin(string? host, string? origin, HttpStatusCode? expected)
+    {
+        using EditorFixture fixture = new();
+        await using McpServerHost host2 = new(fixture.Session, null);
+        await host2.StartAsync("127.0.0.1", 0, null, TestContext.Current.CancellationToken);
+        Uri endpoint = host2.Endpoint!;
+
+        using HttpClient http = new();
+        using HttpRequestMessage request = new(HttpMethod.Post, endpoint) { Content = new StringContent("{}") };
+        if (host is not null)
+            request.Headers.Host = $"{host}:{endpoint.Port}";
+        if (origin is not null)
+            request.Headers.TryAddWithoutValidation("Origin", origin);
+        using HttpResponseMessage response = await http.SendAsync(request, TestContext.Current.CancellationToken);
+
+        if (expected is { } status)
+            Assert.Equal(status, response.StatusCode);
+        else
+            Assert.NotEqual(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Loopback_ClientWithLocalOrigin_Works()
+    {
+        using EditorFixture fixture = new();
+        await using McpServerHost host = new(fixture.Session, null);
+        await host.StartAsync("127.0.0.1", 0, null, TestContext.Current.CancellationToken);
+        await using McpClient client = await ConnectAsync(host.Endpoint!, new Dictionary<string, string> { ["Origin"] = "http://localhost" });
+
+        JsonElement project = await CallAsync(client, "get_project", new());
+        Assert.Equal("Test project", project.GetProperty("name").GetString());
+    }
+
     private static async Task<McpClient> ConnectAsync(Uri endpoint, Dictionary<string, string>? headers = null)
     {
         HttpClientTransport transport = new(new HttpClientTransportOptions
