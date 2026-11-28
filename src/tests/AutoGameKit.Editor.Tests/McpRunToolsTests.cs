@@ -1,3 +1,4 @@
+using System.Net;
 using AutoGameKit.Editor.Mcp;
 using AutoGameKit.Editor.Services;
 using AutoGameKit.Editor.Settings;
@@ -84,7 +85,8 @@ public sealed class McpRunToolsTests
         using EditorFixture fixture = new();
         EditorSettings settings = new() { McpRunOutsideLocalhost = outside };
         await using RunController runs = new(fixture.Session, () => settings, [new FakeDeviceProvider()]);
-        await using McpServerHost host = new(fixture.Session, runs, () => settings);
+        // Rules of 0.0.0.0, socket on 127.0.0.1: no port opened to the network.
+        await using McpServerHost host = new(fixture.Session, runs, () => settings) { TestBindAddress = IPAddress.Loopback };
         await host.StartAsync("0.0.0.0", 0, "key", TestContext.Current.CancellationToken);
         Uri endpoint = new($"http://127.0.0.1:{host.Endpoint!.Port}{McpServerHost.EndpointPath}");
         await using McpClient client = await ConnectAsync(endpoint, new Dictionary<string, string> { ["X-Api-Key"] = "key" });

@@ -57,6 +57,13 @@ public sealed class McpServerHost : IAsyncDisposable
 
     public bool IsRunning => _app is not null;
 
+    /// <summary>
+    /// Tests only: socket address actually bound, while every rule still follows the address passed to
+    /// <see cref="StartAsync"/>. Lets tests cover the outside-localhost rules on 127.0.0.1, so a test run
+    /// never opens a port to the network (and never raises a Windows Firewall prompt).
+    /// </summary>
+    internal IPAddress? TestBindAddress { get; init; }
+
     public static bool IsLoopback(string address)
         => string.Equals(address, "localhost", StringComparison.OrdinalIgnoreCase)
             || (IPAddress.TryParse(address, out IPAddress? ip) && IPAddress.IsLoopback(ip));
@@ -71,7 +78,8 @@ public sealed class McpServerHost : IAsyncDisposable
         bool loopback = IsLoopback(address);
         if (!loopback && string.IsNullOrWhiteSpace(apiKey))
             throw new InvalidOperationException("Listening outside localhost requires an MCP API key.");
-        IPAddress ip = string.Equals(address, "localhost", StringComparison.OrdinalIgnoreCase) ? IPAddress.Loopback : IPAddress.Parse(address);
+        IPAddress ip = TestBindAddress
+            ?? (string.Equals(address, "localhost", StringComparison.OrdinalIgnoreCase) ? IPAddress.Loopback : IPAddress.Parse(address));
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
