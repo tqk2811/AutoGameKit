@@ -7,10 +7,15 @@ namespace AutoGameKit.Vision.Embedding;
 /// <summary>
 /// Folder of downloaded models. Models are not part of the repository: the first use downloads them,
 /// checks size and SHA-256, and keeps them for later runs.
-/// <para>Thread-safe: concurrent requests for the same model wait for one download.</para>
+/// <para>
+/// Thread- and process-safe: concurrent requests for the same model, from this process or others sharing the
+/// folder, wait for one download (a lock file next to the model), and each download writes its own temporary file.
+/// </para>
 /// </summary>
 public sealed class ModelCache
 {
+    private static readonly TimeSpan _lockRetryDelay = TimeSpan.FromMilliseconds(100);
+
     private readonly HttpClient _httpClient;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
 
@@ -55,6 +60,9 @@ public sealed class ModelCache
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            System.IO.Directory.CreateDirectory(Directory);
+            await using FileStream processLock = await AcquireFileLockAsync(path + ".lock", cancellationToken).ConfigureAwait(false);
+            // Another process may have finished the download while we waited for the lock.
             if (IsCached(model))
                 return path;
             await DownloadAsync(model, path, progress, cancellationToken).ConfigureAwait(false);
@@ -66,10 +74,30 @@ public sealed class ModelCache
         }
     }
 
+    /// <summary>
+    /// Opens the lock file exclusively, retrying while another process holds it. The file deletes itself on close.
+    /// A file lock (rather than a named mutex) is released by the OS if the process dies, and works across awaits.
+    /// </summary>
+    private static async Task<FileStream> AcquireFileLockAsync(string lockPath, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Held by another process (sharing violation, or pending delete of its lock file).
+                await Task.Delay(_lockRetryDelay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
     private async Task DownloadAsync(OnnxModelDescriptor model, string path, IProgress<long>? progress, CancellationToken cancellationToken)
     {
-        System.IO.Directory.CreateDirectory(Directory);
-        string partial = path + ".part";
+        // A unique name: never shares (or deletes) the temporary file of another download.
+        string partial = $"{path}.{Guid.NewGuid():N}.part";
         try
         {
             using HttpResponseMessage response = await _httpClient
@@ -80,7 +108,7 @@ public sealed class ModelCache
             using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long total = 0;
             await using (Stream source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
-            await using (FileStream target = new(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
+            await using (FileStream target = new(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
             {
                 byte[] buffer = new byte[1 << 16];
                 int read;
@@ -97,7 +125,14 @@ public sealed class ModelCache
             if (total != model.Size || !string.Equals(actual, model.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"Model '{model.Url}' does not match the pinned file: got {total} bytes, SHA-256 {actual}.");
 
-            File.Move(partial, path, overwrite: true);
+            try
+            {
+                File.Move(partial, path, overwrite: true);
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && IsCached(model))
+            {
+                // The target is in use (e.g. loaded by a process that did not take the lock) but already complete.
+            }
         }
         finally
         {

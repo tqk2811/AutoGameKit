@@ -1,5 +1,3 @@
-using System.Drawing;
-
 namespace AutoGameKit.Vision.Embedding.Interfaces;
 
 /// <summary>
@@ -12,5 +10,5 @@ public interface IImageEmbedder
     int Dimension { get; }
 
     /// <summary>L2-normalised embedding of the image: cosine similarity is a plain dot product.</summary>
-    float[] Embed(Bitmap image);
+    float[] Embed(SearchImage image);
 }

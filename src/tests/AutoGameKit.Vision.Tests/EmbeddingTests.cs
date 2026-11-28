@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using AutoGameKit.Vision.Embedding;
 using AutoGameKit.Vision.Embedding.Helpers;
 using AutoGameKit.Vision.Embedding.Models;
+using Microsoft.ML.OnnxRuntime;
 
 namespace AutoGameKit.Vision.Tests;
 
@@ -34,17 +35,66 @@ public sealed class EmbeddingTests
             graphics.FillRectangle(Brushes.Red, 100, 0, 100, 100);
         }
 
-        float[] tensor = ClipImageEmbedder.Preprocess(image);
+        using SearchImage search = new(image);
+        float[] tensor = ClipImageEmbedder.Preprocess(search.Image, ClipImageEmbedder.DefaultInputSize, ClipImageEmbedder.DefaultInputSize);
 
-        const int plane = ClipImageEmbedder.InputSize * ClipImageEmbedder.InputSize;
+        const int plane = ClipImageEmbedder.DefaultInputSize * ClipImageEmbedder.DefaultInputSize;
         Assert.Equal(3 * plane, tensor.Length);
-        int center = 112 * ClipImageEmbedder.InputSize + 112;
+        int center = 112 * ClipImageEmbedder.DefaultInputSize + 112;
         Assert.Equal((1f - 0.48145466f) / 0.26862954f, tensor[center], 3);
         Assert.Equal((0f - 0.4578275f) / 0.26130258f, tensor[plane + center], 3);
         // Near the left edge of the crop there is no blue: the blue sides were cut off.
         // (A few pixels in: bicubic resampling may bleed one source pixel across the crop border.)
-        int nearEdge = 112 * ClipImageEmbedder.InputSize + 6;
+        int nearEdge = 112 * ClipImageEmbedder.DefaultInputSize + 6;
         Assert.Equal((0f - 0.40821073f) / 0.27577711f, tensor[2 * plane + nearEdge], 2);
+    }
+
+    [Fact]
+    public void Preprocess_UsesModelInputSizeForNonSquareInputs()
+    {
+        // A model taking 64x32 (W x H): a 200x100 image fills it exactly, left half red, right half blue.
+        using Bitmap image = new(200, 100);
+        using (Graphics graphics = Graphics.FromImage(image))
+        {
+            graphics.Clear(Color.Blue);
+            graphics.FillRectangle(Brushes.Red, 0, 0, 100, 100);
+        }
+        using SearchImage search = new(image);
+
+        float[] tensor = ClipImageEmbedder.Preprocess(search.Image, 64, 32);
+
+        Assert.Equal(3 * 64 * 32, tensor.Length);
+        Assert.Equal((1f - 0.48145466f) / 0.26862954f, tensor[16 * 64 + 10], 3);
+        Assert.Equal((1f - 0.40821073f) / 0.27577711f, tensor[2 * 64 * 32 + 16 * 64 + 54], 3);
+    }
+
+    [Fact]
+    public async Task ModelCache_TwoCachesOnOneFolderDownloadOnce()
+    {
+        // Two caches stand for two processes: only the lock file in the folder coordinates them.
+        byte[] content = RandomNumberGenerator.GetBytes(4000);
+        string hash = Convert.ToHexStringLower(SHA256.HashData(content));
+        string directory = Path.Combine(Path.GetTempPath(), "AutoGameKit.Vision.Tests", Guid.NewGuid().ToString("N"));
+        CountingHandler handler = new(content, TimeSpan.FromMilliseconds(300));
+        using HttpClient client = new(handler);
+        OnnxModelDescriptor model = new("shared.onnx", new Uri("https://example.invalid/shared"), hash, content.Length);
+        CancellationToken token = TestContext.Current.CancellationToken;
+        try
+        {
+            ModelCache first = new(directory, client);
+            ModelCache second = new(directory, client);
+
+            string[] paths = await Task.WhenAll(first.EnsureAsync(model, cancellationToken: token), second.EnsureAsync(model, cancellationToken: token));
+
+            Assert.Equal(1, handler.Requests);
+            Assert.All(paths, p => Assert.Equal(content, File.ReadAllBytes(p)));
+            // Neither temporary nor lock files are left behind.
+            Assert.Equal(["shared.onnx"], Directory.GetFiles(directory).Select(Path.GetFileName));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -82,7 +132,8 @@ public sealed class EmbeddingTests
             cache.IsCached(model) || Environment.GetEnvironmentVariable(_downloadVariable) == "1",
             $"CLIP model not in '{cache.Directory}'; set {_downloadVariable}=1 to download it.");
 
-        using ClipImageEmbedder embedder = await ClipImageEmbedder.CreateAsync(cache, model, TestContext.Current.CancellationToken);
+        using SessionOptions options = new() { IntraOpNumThreads = 1 };
+        using ClipImageEmbedder embedder = await ClipImageEmbedder.CreateAsync(cache, model, options, TestContext.Current.CancellationToken);
         using Bitmap screen = TestProject.Noise(320, 240, seed: 30);
         using Bitmap brighter = Brighten(screen);
         using Bitmap other = new(320, 240);
@@ -92,10 +143,16 @@ public sealed class EmbeddingTests
             graphics.FillEllipse(Brushes.DarkGreen, 60, 40, 200, 160);
         }
 
-        float[] a = embedder.Embed(screen);
-        float[] b = embedder.Embed(brighter);
-        float[] c = embedder.Embed(other);
+        using SearchImage screenImage = new(screen);
+        using SearchImage brighterImage = new(brighter);
+        using SearchImage otherImage = new(other);
+        float[] a = embedder.Embed(screenImage);
+        float[] b = embedder.Embed(brighterImage);
+        float[] c = embedder.Embed(otherImage);
 
+        // Input size read from the model metadata.
+        Assert.Equal(224, embedder.InputWidth);
+        Assert.Equal(224, embedder.InputHeight);
         Assert.Equal(512, embedder.Dimension);
         Assert.Equal(512, a.Length);
         Assert.Equal(1f, EmbeddingHelper.CosineSimilarity(a, a), 4);
@@ -109,6 +166,20 @@ public sealed class EmbeddingTests
         using SolidBrush overlay = new(Color.FromArgb(40, Color.White));
         graphics.FillRectangle(overlay, 0, 0, result.Width, result.Height);
         return result;
+    }
+
+    private sealed class CountingHandler(byte[] content, TimeSpan delay) : HttpMessageHandler
+    {
+        private int _requests;
+
+        public int Requests => _requests;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+            await Task.Delay(delay, cancellationToken);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(content) };
+        }
     }
 
     private sealed class StaticHandler(byte[] content) : HttpMessageHandler
