@@ -54,6 +54,12 @@ public sealed record RunOptions
     /// <summary>Longest one <see cref="Interfaces.IStuckHandler.HandleAsync"/> call may take; past it the stuck is unresolved. Null = no limit.</summary>
     public TimeSpan? StuckHandlerTimeout { get; init; } = TimeSpan.FromMinutes(3);
 
+    /// <summary>
+    /// Longest one <see cref="Interfaces.IStuckOutcomeObserver.OnOutcomeAsync"/> call may hold the session; past it the
+    /// session moves on (the call is cancelled and abandoned).
+    /// </summary>
+    public TimeSpan StuckOutcomeTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
     /// <summary>Steps kept in <see cref="RunSession.History"/>.</summary>
     public int HistoryCapacity { get; init; } = 1000;
 

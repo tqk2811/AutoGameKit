@@ -4,6 +4,7 @@ using AutoGameKit.Agent.Actions;
 using AutoGameKit.Agent.Enums;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
+using AutoGameKit.Runtime.Enums;
 using AutoGameKit.Runtime.Interfaces;
 using AutoGameKit.Runtime.Models;
 using AutoGameKit.Vision;
@@ -28,9 +29,14 @@ namespace AutoGameKit.Runtime.Agent;
 /// module (store searched with <see cref="StuckResolverOptions.MatchModule"/> off) keeps its device actions but loses its jumps.</item>
 /// <item>No frame, no usable action, or any failure: <see cref="StuckResolution.Unresolved"/>. Cancellation propagates.</item>
 /// </list>
+/// <para>
+/// Also an <see cref="IStuckOutcomeObserver"/>: a resolution carrying a situation id (<see cref="StuckResolution.Tag"/>)
+/// scores that pattern: <see cref="StuckOutcome.Escaped"/> is a success, <see cref="StuckOutcome.ReplayFailed"/> and
+/// <see cref="StuckOutcome.StuckAgain"/> a failure, <see cref="StuckOutcome.Unknown"/> is ignored. A store error is logged.
+/// </para>
 /// Thread-safe as long as the embedder, store and advisor are.
 /// </summary>
-public sealed class AgentStuckHandler : IStuckHandler
+public sealed class AgentStuckHandler : IStuckHandler, IStuckOutcomeObserver
 {
     /// <summary>Prefix of <see cref="StuckResolution.Note"/>; the situation id follows as <c>situation=&lt;guid&gt;</c>.</summary>
     public const string NotePrefix = "agent";
@@ -69,9 +75,14 @@ public sealed class AgentStuckHandler : IStuckHandler
     public Task<SituationRecord?> ReportOutcomeAsync(Guid situationId, bool succeeded, CancellationToken cancellationToken = default)
         => _store.RecordOutcomeAsync(situationId, succeeded, cancellationToken);
 
-    /// <summary>Situation id of a resolution made by this handler, read back from its note.</summary>
+    /// <summary>Situation id of a resolution made by this handler: its <see cref="StuckResolution.Tag"/>, else read back from its note.</summary>
     public static bool TryGetSituationId(StuckResolution? resolution, out Guid situationId)
     {
+        if (resolution?.Tag is Guid tagged)
+        {
+            situationId = tagged;
+            return true;
+        }
         situationId = Guid.Empty;
         const string key = " situation=";
         string? note = resolution?.Note;
@@ -132,7 +143,28 @@ public sealed class AgentStuckHandler : IStuckHandler
             _logger.LogWarning("Agent answer for {Device} has no action Runtime can replay.", context.DeviceKey);
             return StuckResolution.Unresolved($"{NotePrefix}: no replayable action.");
         }
-        return resolution;
+        return result.SituationId is Guid situation ? resolution with { Tag = situation } : resolution;
+    }
+
+    public async Task OnOutcomeAsync(StuckContext context, StuckResolution resolution, StuckOutcome outcome, CancellationToken cancellationToken)
+    {
+        bool? succeeded = outcome switch
+        {
+            StuckOutcome.Escaped => true,
+            StuckOutcome.ReplayFailed or StuckOutcome.StuckAgain => false,
+            _ => null,
+        };
+        if (succeeded is not bool value || !TryGetSituationId(resolution, out Guid id))
+            return;
+        try
+        {
+            await _store.RecordOutcomeAsync(id, value, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Scoring is best effort: the session must not suffer from a store that is down.
+            _logger.LogWarning(ex, "Could not record outcome {Outcome} of situation {Id}.", outcome, id);
+        }
     }
 
     private Task<StuckResolverResult> ResolveAsync(StuckResolver resolver, StuckContext context, CancellationToken cancellationToken)

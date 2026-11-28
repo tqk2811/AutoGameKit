@@ -38,6 +38,7 @@ namespace AutoGameKit.Runtime;
 /// at most <see cref="RunOptions.MaxStuckAttemptsPerNode"/> times per node between two real progress events, at most
 /// <see cref="RunOptions.MaxStuckHandlerCalls"/> times per window (one more stuck ends the session), and each call is
 /// bounded by <see cref="RunOptions.StuckHandlerTimeout"/>. A replay that fails on a live device counts as unresolved.
+/// A handler that is also an <see cref="IStuckOutcomeObserver"/> is told what became of each resolution it returned.
 /// </para>
 /// <para>Events are raised on the session's own thread; handlers must be quick and must marshal to the UI themselves.</para>
 /// <para>The device is not owned: the session never disposes it.</para>
@@ -61,6 +62,8 @@ public sealed class RunSession
     private readonly Queue<DateTimeOffset> _handlerCalls = new();
     private readonly StuckDetectionSettings _detection;
     private (string? Module, string NodeId)? _current;
+    // Resolution applied whose outcome is not reported yet (session thread only).
+    private PendingOutcome? _pendingOutcome;
 
     public RunSession(CompiledProject project, IDevice device, ExecutorRegistry executors,
         RuntimeServices? services = null, RunOptions? options = null)
@@ -215,6 +218,11 @@ public sealed class RunSession
         {
             Device.Disconnected -= OnDisconnected;
         }
+        if (_pendingOutcome is PendingOutcome pending)
+        {
+            pending.Outcome ??= StuckOutcome.Unknown;
+            await FlushOutcomeAsync();
+        }
         result = result with { Elapsed = watch.Elapsed };
         Result = result;
         lock (_sync)
@@ -228,6 +236,8 @@ public sealed class RunSession
     {
         _progress.MarkProgress();
         _stuckAttempts.Clear();
+        if (_pendingOutcome is { Outcome: null } pending)
+            pending.Outcome = StuckOutcome.Escaped;
     }
 
     internal void ExcludeWait(TimeSpan waited) => _progress.ExcludeWait(waited);
@@ -260,6 +270,8 @@ public sealed class RunSession
                     continue;
             }
 
+            if (_pendingOutcome is { Outcome: not null })
+                await FlushOutcomeAsync();
             await WaitIfPausedAsync(token);
             token.ThrowIfCancellationRequested();
             if (!Device.IsAlive)
@@ -322,6 +334,12 @@ public sealed class RunSession
         Raise(StepCompleted, new StepEventArgs(this, module, node.Id, node.Node.Type, record));
 
         string key = NodeKey(module, node.Id);
+        // The node a resolution led to went on normally: the stuck is behind.
+        if (_pendingOutcome is { Outcome: null, TargetKey: string target } pending && target == key && failure is null
+            && branch is not null && !IsStuckBranch(node, branch) && frame.Graph.TryGetNext(node.Id, branch, out _))
+        {
+            pending.Outcome = StuckOutcome.Escaped;
+        }
 
         if (failure is StuckReason reason)
         {
@@ -468,11 +486,17 @@ public sealed class RunSession
     {
         CallFrame frame = Top;
         string key = NodeKey(frame.Graph.Module, node.Id);
+        if (_pendingOutcome is PendingOutcome previous)
+        {
+            previous.Outcome ??= key == previous.NodeKey || key == previous.TargetKey ? StuckOutcome.StuckAgain : StuckOutcome.Unknown;
+            await FlushOutcomeAsync();
+        }
         int attempt = _stuckAttempts.GetValueOrDefault(key);
         _stuckAttempts[key] = attempt + 1;
 
         StuckResolution resolution;
         bool capReached = false;
+        bool asked = false;
         StuckContext context = await CreateStuckContextAsync(screen, reason, node, branch, message, attempt, token);
         try
         {
@@ -491,6 +515,7 @@ public sealed class RunSession
                 SetState(SessionState.HandlingStuck);
                 try
                 {
+                    asked = true;
                     resolution = await CallStuckHandlerAsync(context, token);
                 }
                 finally
@@ -521,6 +546,11 @@ public sealed class RunSession
         _progress.Restart();
         if (capReached)
             return Transition.End(SessionState.Stuck, null, $"{message} {resolution.Note}");
+        if (asked && Services.StuckHandler is IStuckOutcomeObserver
+            && resolution.Kind is StuckResolutionKind.Retry or StuckResolutionKind.JumpTo or StuckResolutionKind.ExitModule)
+        {
+            _pendingOutcome = new PendingOutcome(reported, resolution, key);
+        }
         return await ApplyAsync(screen, resolution, node, message, token);
     }
 
@@ -633,12 +663,14 @@ public sealed class RunSession
             case StuckResolutionKind.Retry:
                 if (!await TryReplayAsync(screen, resolution, token))
                     break;
+                SetOutcomeTarget(resolution, Top.Graph.Module, node.Id);
                 return Transition.Goto(node.Id);
             case StuckResolutionKind.JumpTo when resolution.Module is null:
                 if (resolution.NodeId is null || !Top.Graph.Nodes.ContainsKey(resolution.NodeId))
                     break;
                 if (!await TryReplayAsync(screen, resolution, token))
                     break;
+                SetOutcomeTarget(resolution, Top.Graph.Module, resolution.NodeId);
                 return Transition.Goto(resolution.NodeId);
             case StuckResolutionKind.JumpTo:
             {
@@ -651,6 +683,7 @@ public sealed class RunSession
                     break;
                 if (!await TryReplayAsync(screen, resolution, token))
                     break;
+                SetOutcomeTarget(resolution, module.Module, start);
                 if (IsRoot)
                 {
                     PushModule(module, node.Id);
@@ -666,7 +699,11 @@ public sealed class RunSession
                 if (!await TryReplayAsync(screen, resolution, token))
                     break;
                 if (IsRoot)
+                {
+                    if (_pendingOutcome is { Outcome: null } done && ReferenceEquals(done.Resolution, resolution))
+                        done.Outcome = StuckOutcome.Escaped;
                     return Transition.End(SessionState.Completed, resolution.Result, resolution.Note);
+                }
                 string caller = Top.CallerNodeId!;
                 _stack.RemoveAt(_stack.Count - 1);
                 return Transition.Follow(caller, resolution.Result);
@@ -674,6 +711,11 @@ public sealed class RunSession
         }
 
         // Unresolved (or a resolution pointing nowhere, or whose replay failed): leave modules until a caller handles "stuck".
+        if (_pendingOutcome is { Outcome: null } failed && ReferenceEquals(failed.Resolution, resolution))
+        {
+            failed.Outcome = StuckOutcome.ReplayFailed;
+            await FlushOutcomeAsync();
+        }
         while (!IsRoot)
         {
             string caller = Top.CallerNodeId!;
@@ -682,6 +724,50 @@ public sealed class RunSession
                 return Transition.Goto(to);
         }
         return Transition.End(SessionState.Stuck, null, message);
+    }
+
+    // The node the applied resolution leads to: running it normally there means the stuck was escaped.
+    private void SetOutcomeTarget(StuckResolution resolution, string? module, string nodeId)
+    {
+        if (_pendingOutcome is { Outcome: null } pending && ReferenceEquals(pending.Resolution, resolution))
+            pending.TargetKey = NodeKey(module, nodeId);
+    }
+
+    // Reports a settled outcome to the observer. Never throws and holds the session at most StuckOutcomeTimeout:
+    // a late observer is abandoned (its token cancelled), a failing one logged. Not tied to the session token, so the
+    // outcome of a stopped session is still reported.
+    private async Task FlushOutcomeAsync()
+    {
+        if (_pendingOutcome is not { Outcome: StuckOutcome outcome } pending)
+            return;
+        _pendingOutcome = null;
+        if (Services.StuckHandler is not IStuckOutcomeObserver observer)
+            return;
+        TimeSpan limit = Options.StuckOutcomeTimeout > TimeSpan.Zero ? Options.StuckOutcomeTimeout : TimeSpan.Zero;
+        CancellationTokenSource timeout = new(limit, Services.TimeProvider);
+        Task? call = null;
+        try
+        {
+            call = observer.OnOutcomeAsync(pending.Context, pending.Resolution, outcome, timeout.Token);
+            await call.WaitAsync(limit, Services.TimeProvider);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("The stuck outcome observer did not return within {Seconds:0.#} s.", limit.TotalSeconds);
+            timeout.Cancel();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "The stuck outcome observer failed ({Outcome}).", outcome);
+        }
+        finally
+        {
+            ObserveAbandoned(call);
+            if (call is null || call.IsCompleted)
+                timeout.Dispose();
+            else
+                _ = call.ContinueWith(_ => timeout.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 
     // A replay failing on a live device is a failed attempt (false); a lost device or a stop propagates.
@@ -860,6 +946,22 @@ public sealed class RunSession
         public static Transition Follow(string fromNodeId, string branch) => new(TransitionKind.Follow, fromNodeId, branch, default, null);
 
         public static Transition End(SessionState state, string? value, string? message) => new(TransitionKind.End, null, value, state, message);
+    }
+
+    private sealed class PendingOutcome(StuckContext context, StuckResolution resolution, string nodeKey)
+    {
+        public StuckContext Context { get; } = context;
+
+        public StuckResolution Resolution { get; } = resolution;
+
+        /// <summary>Node key of the stuck.</summary>
+        public string NodeKey { get; } = nodeKey;
+
+        /// <summary>Node key the resolution led to; null until applied (or for an exit).</summary>
+        public string? TargetKey { get; set; }
+
+        /// <summary>Settled outcome waiting to be reported; null while still open.</summary>
+        public StuckOutcome? Outcome { get; set; }
     }
 
     private sealed class DeviceLostException() : Exception("The device disconnected.");

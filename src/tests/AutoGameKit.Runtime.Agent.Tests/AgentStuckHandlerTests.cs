@@ -145,7 +145,9 @@ public sealed class AgentStuckHandlerTests : IDisposable
         Assert.Equal(ReplayAction.Wait(TimeSpan.FromMilliseconds(100)), resolution.Actions[3]);
         Assert.Single(_budget.Acquired);
         Assert.Empty(_budget.Refunded);
+        Assert.IsType<Guid>(resolution.Tag);
         Assert.True(AgentStuckHandler.TryGetSituationId(resolution, out Guid id));
+        Assert.Equal(resolution.Tag, id);
         Assert.NotNull(await _store.GetAsync(id, Token));
         VisionAdviceRequest request = Assert.IsType<VisionAdviceRequest>(_advisor.LastRequest);
         Assert.Equal(20, request.Context.ScreenWidth);
