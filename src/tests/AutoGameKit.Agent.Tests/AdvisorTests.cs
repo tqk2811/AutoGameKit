@@ -69,7 +69,7 @@ public sealed class AdviceResponseParserTests
 
 public sealed class ClaudeApiVisionAdvisorTests
 {
-    private const string SecretKey = "sk-ant-test-SECRET";
+    private const string SecretKey = "sk-ant-api03-test-SECRET";
 
     private sealed class CapturingHandler(HttpStatusCode status, string responseBody) : HttpMessageHandler
     {
@@ -86,34 +86,52 @@ public sealed class ClaudeApiVisionAdvisorTests
     }
 
     private static string MessageBody(string text, string stopReason = "end_turn")
-        => JsonSerializer.Serialize(new { id = "msg_1", type = "message", role = "assistant", stop_reason = stopReason, content = new[] { new { type = "text", text } } });
+        => JsonSerializer.Serialize(new
+        {
+            id = "msg_1",
+            type = "message",
+            role = "assistant",
+            model = "claude-opus-5-5",
+            stop_reason = stopReason,
+            stop_sequence = (string?)null,
+            content = new[] { new { type = "text", text } },
+            usage = new { input_tokens = 10, output_tokens = 20 },
+        });
+
+    private static ClaudeApiOptions Options(bool fallback = true)
+        => new() { ApiKey = SecretKey, MaxRetries = 0, UseServerSideFallback = fallback, BaseAddress = new Uri("https://api.test.invalid/") };
 
     [Fact]
-    public async Task Advise_SendsImageSchemaAndHeaders_ParsesAnswer()
+    public async Task Advise_SendsImageSchemaEffortFallback_ParsesAnswer()
     {
         var handler = new CapturingHandler(HttpStatusCode.OK, MessageBody(AdvisorTestData.ResolvedJson));
         using var http = new HttpClient(handler);
-        var advisor = new ClaudeApiVisionAdvisor(http, new ClaudeApiOptions { ApiKey = SecretKey });
+        using var advisor = new ClaudeApiVisionAdvisor(Options(), http);
 
         VisionAdvice advice = await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken);
 
         Assert.Equal(VisionAdviceStatus.Resolved, advice.Status);
         Assert.Equal(2, advice.Actions.Count);
-        Assert.Equal("claude-api:claude-sonnet-5-5", advice.AdvisorName);
+        Assert.Equal("claude-api:claude-opus-5-5", advice.AdvisorName);
 
         HttpRequestMessage request = handler.Request!;
-        Assert.Equal("https://api.anthropic.com/v1/messages", request.RequestUri!.ToString());
-        Assert.Equal(SecretKey, request.Headers.GetValues("x-api-key").Single());
-        Assert.Equal("2026-10-21", request.Headers.GetValues("anthropic-version").Single());
-        Assert.Equal("server-side-fallback-2026-07-01", request.Headers.GetValues("anthropic-beta").Single());
+        Assert.StartsWith("https://api.test.invalid/v1/messages", request.RequestUri!.ToString());
+        Assert.Equal("Bearer " + SecretKey, request.Headers.Authorization!.ToString()); // this SDK sends ApiKey as a bearer token
+        Assert.Contains("server-side-fallback-2026-07-01", string.Join(",", request.Headers.GetValues("anthropic-beta")));
 
         using JsonDocument body = JsonDocument.Parse(handler.Body!);
         JsonElement root = body.RootElement;
-        Assert.Equal("claude-sonnet-5-5", root.GetProperty("model").GetString());
+        Assert.Equal("claude-opus-5-5", root.GetProperty("model").GetString());
         Assert.Equal("default", root.GetProperty("fallbacks").GetString());
-        Assert.Equal("json_schema", root.GetProperty("output_config").GetProperty("format").GetProperty("type").GetString());
+        Assert.Equal("medium", root.GetProperty("output_config").GetProperty("effort").GetString());
+        JsonElement format = root.GetProperty("output_config").GetProperty("format");
+        Assert.Equal("json_schema", format.GetProperty("type").GetString());
+        Assert.Equal("object", format.GetProperty("schema").GetProperty("type").GetString());
+        Assert.False(root.TryGetProperty("temperature", out _));
+        Assert.False(root.TryGetProperty("top_p", out _));
         JsonElement image = root.GetProperty("messages")[0].GetProperty("content")[0];
         Assert.Equal("image", image.GetProperty("type").GetString());
+        Assert.Equal("image/png", image.GetProperty("source").GetProperty("media_type").GetString());
         Assert.Equal(Convert.ToBase64String(AdvisorTestData.Request().ImagePng.Span), image.GetProperty("source").GetProperty("data").GetString());
         Assert.Contains("open the daily reward", root.GetProperty("messages")[0].GetProperty("content")[1].GetProperty("text").GetString());
     }
@@ -123,23 +141,36 @@ public sealed class ClaudeApiVisionAdvisorTests
     {
         var handler = new CapturingHandler(HttpStatusCode.Unauthorized, """{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}""");
         using var http = new HttpClient(handler);
-        var advisor = new ClaudeApiVisionAdvisor(http, new ClaudeApiOptions { ApiKey = SecretKey, Model = "claude-opus-5-5", UseServerSideFallback = false });
+        using var advisor = new ClaudeApiVisionAdvisor(Options(fallback: false), http);
 
         VisionAdvice advice = await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken);
 
         Assert.Equal(VisionAdviceStatus.Failed, advice.Status);
         Assert.Contains("401", advice.Explanation);
         Assert.DoesNotContain(SecretKey, advice.Explanation);
-        Assert.False(handler.Request!.Headers.Contains("anthropic-beta"));
-        Assert.DoesNotContain(SecretKey, new ClaudeApiOptions { ApiKey = SecretKey }.ToString());
+        Assert.False(handler.Request!.Headers.Contains("anthropic-beta") && handler.Request.Headers.GetValues("anthropic-beta").Any(x => x.Contains("server-side-fallback")));
+        using JsonDocument body = JsonDocument.Parse(handler.Body!);
+        Assert.False(body.RootElement.TryGetProperty("fallbacks", out _));
+        Assert.DoesNotContain(SecretKey, Options().ToString());
     }
 
     [Fact]
     public async Task Advise_Refusal_Fails()
     {
         using var http = new HttpClient(new CapturingHandler(HttpStatusCode.OK, MessageBody("", "refusal")));
-        var advisor = new ClaudeApiVisionAdvisor(http, new ClaudeApiOptions { ApiKey = SecretKey });
-        Assert.Equal(VisionAdviceStatus.Failed, (await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken)).Status);
+        using var advisor = new ClaudeApiVisionAdvisor(Options(), http);
+        VisionAdvice advice = await advisor.AdviseAsync(AdvisorTestData.Request(), TestContext.Current.CancellationToken);
+        Assert.Equal(VisionAdviceStatus.Failed, advice.Status);
+        Assert.Contains("refusal", advice.Explanation);
+    }
+
+    [Fact]
+    public void Options_DefaultModelIsOpusWithMediumEffort()
+    {
+        var options = new ClaudeApiOptions { ApiKey = SecretKey };
+        Assert.Equal("claude-opus-5-5", options.Model);
+        Assert.Equal(Anthropic.Models.Beta.Messages.Effort.Medium, options.Effort);
+        Assert.True(options.UseServerSideFallback);
     }
 }
 

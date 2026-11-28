@@ -1,7 +1,10 @@
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
+using Anthropic;
+using Anthropic.Exceptions;
+using Anthropic.Models.Beta;
+using Anthropic.Models.Beta.Messages;
+using AutoGameKit.Agent.Actions;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
 using Microsoft.Extensions.Logging;
@@ -10,27 +13,50 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace AutoGameKit.Agent.Advisors;
 
 /// <summary>
-/// Calls the Claude Messages API directly with an API key (Plan 4: preferred for bots running 24/7): the PNG goes
-/// as a base64 image block, the answer is constrained to <see cref="AdvicePrompt.ResponseSchemaJson"/> through
-/// structured outputs (<c>output_config.format</c>). Plain HttpClient on purpose (the brief allows it; no SDK dependency).
+/// Calls the Claude Messages API through the official <c>Anthropic</c> SDK (Plan 4: preferred for bots running 24/7):
+/// the PNG goes as a base64 image block, the answer is constrained to <see cref="AdvicePrompt.ResponseSchemaJson"/>
+/// through structured outputs (<c>output_config.format</c>), effort is set explicitly, and by default a policy
+/// decline is re-served by the server-side fallback (<c>fallbacks: "default"</c>, beta endpoint). A
+/// <c>stop_reason</c> of <c>refusal</c> that survives the fallback is <see cref="Enums.VisionAdviceStatus.Failed"/>.
+/// No sampling parameters (temperature/top_p) are sent.
+/// <para>Owns its <see cref="AnthropicClient"/> (disposed with the advisor); an <see cref="HttpClient"/> passed in stays the caller's.</para>
 /// </summary>
-public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor
+public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor, IDisposable
 {
-    private const string FallbackBeta = "server-side-fallback-2026-07-01";
-    private static readonly JsonNode Schema = JsonNode.Parse(AdvicePrompt.ResponseSchemaJson)!;
+    private static readonly IReadOnlyDictionary<string, JsonElement> Schema = ReadSchema();
 
-    private readonly HttpClient _http;
+    private readonly IAnthropicClient _client;
     private readonly ClaudeApiOptions _options;
     private readonly ILogger _logger;
+    private readonly AgentActionSanitizer _sanitizer;
 
-    /// <param name="http">Owned by the caller; its own timeout should be at least <see cref="ClaudeApiOptions.Timeout"/>.</param>
-    public ClaudeApiVisionAdvisor(HttpClient http, ClaudeApiOptions options, ILogger<ClaudeApiVisionAdvisor>? logger = null)
+    /// <param name="http">
+    /// Optional transport (tests, proxies); owned by the caller. Null = the SDK's own. Its own <see cref="HttpClient.Timeout"/>
+    /// (100 s by default) should be infinite or above <see cref="ClaudeApiOptions.Timeout"/>, the SDK times the call itself.
+    /// </param>
+    /// <param name="sanitizer">Null = <see cref="AgentActionSanitizer.Default"/>.</param>
+    public ClaudeApiVisionAdvisor(
+        ClaudeApiOptions options,
+        HttpClient? http = null,
+        ILogger<ClaudeApiVisionAdvisor>? logger = null,
+        AgentActionSanitizer? sanitizer = null)
     {
-        _http = http ?? throw new ArgumentNullException(nameof(http));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         if (string.IsNullOrWhiteSpace(options.ApiKey))
             throw new ArgumentException("ClaudeApiOptions.ApiKey is empty.", nameof(options));
         _logger = (ILogger?)logger ?? NullLogger.Instance;
+        _sanitizer = sanitizer ?? AgentActionSanitizer.Default;
+
+        _client = new AnthropicClient
+        {
+            ApiKey = options.ApiKey,
+            Timeout = options.Timeout,
+            MaxRetries = options.MaxRetries,
+        };
+        if (options.BaseAddress is not null)
+            _client = _client.WithOptions(x => x with { BaseUrl = options.BaseAddress.ToString().TrimEnd('/') });
+        if (http is not null)
+            _client = _client.WithOptions(x => x with { HttpClient = http });
     }
 
     public string Name => "claude-api:" + _options.Model;
@@ -38,125 +64,83 @@ public sealed class ClaudeApiVisionAdvisor : IVisionAdvisor
     public async Task<VisionAdvice> AdviseAsync(VisionAdviceRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(_options.Timeout);
-
-        using HttpRequestMessage message = BuildRequest(request);
+        MessageCreateParams parameters = BuildParams(request);
         try
         {
-            // Default ResponseContentRead: the body is read inside SendAsync, under the timeout.
-            using HttpResponseMessage response = await _http.SendAsync(message, timeout.Token).ConfigureAwait(false);
-            string body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                _logger.LogWarning("Claude API returned {Status}", (int)response.StatusCode);
-                return VisionAdvice.Failed(Name, $"Claude API HTTP {(int)response.StatusCode}: {Truncate(ReadErrorMessage(body))}");
-            }
-
-            return ParseResponse(body, request);
+            BetaMessage response = await _client.Beta.Messages.Create(parameters, cancellationToken).ConfigureAwait(false);
+            return ParseResponse(response, request);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return VisionAdvice.Failed(Name, $"Claude API did not answer within {_options.Timeout.TotalSeconds:0} s.");
         }
-        catch (HttpRequestException ex)
+        catch (AnthropicApiException ex)
         {
-            _logger.LogWarning(ex, "Claude API call failed");
-            return VisionAdvice.Failed(Name, "Claude API call failed: " + ex.Message);
+            _logger.LogWarning("Claude API returned {Status}", (int)ex.StatusCode);
+            return VisionAdvice.Failed(Name, $"Claude API HTTP {(int)ex.StatusCode}: {Truncate(ex.Message)}");
+        }
+        catch (Exception ex) when (ex is AnthropicException or HttpRequestException)
+        {
+            _logger.LogWarning("Claude API call failed: {Error}", ex.GetType().Name);
+            return VisionAdvice.Failed(Name, "Claude API call failed: " + Truncate(ex.Message));
         }
     }
 
-    internal HttpRequestMessage BuildRequest(VisionAdviceRequest request)
+    internal MessageCreateParams BuildParams(VisionAdviceRequest request)
     {
-        var outputConfig = new JsonObject { ["format"] = new JsonObject { ["type"] = "json_schema", ["schema"] = Schema.DeepClone() } };
-        if (_options.Effort is not null)
-            outputConfig["effort"] = _options.Effort;
-
-        var body = new JsonObject
+        var content = new List<BetaContentBlockParam>
         {
-            ["model"] = _options.Model,
-            ["max_tokens"] = _options.MaxTokens,
-            ["system"] = AdvicePrompt.SystemPrompt,
-            ["messages"] = new JsonArray
+            new BetaImageBlockParam
             {
-                new JsonObject
-                {
-                    ["role"] = "user",
-                    ["content"] = new JsonArray
-                    {
-                        new JsonObject
-                        {
-                            ["type"] = "image",
-                            ["source"] = new JsonObject
-                            {
-                                ["type"] = "base64",
-                                ["media_type"] = "image/png",
-                                ["data"] = Convert.ToBase64String(request.ImagePng.Span),
-                            },
-                        },
-                        new JsonObject { ["type"] = "text", ["text"] = AdvicePrompt.BuildUserText(request) },
-                    },
-                },
+                Source = new BetaBase64ImageSource { Data = Convert.ToBase64String(request.ImagePng.Span), MediaType = MediaType.ImagePng },
             },
-            ["output_config"] = outputConfig,
+            new BetaTextBlockParam { Text = AdvicePrompt.BuildUserText(request) },
         };
-        if (_options.UseServerSideFallback)
-            body["fallbacks"] = "default";
 
-        var message = new HttpRequestMessage(HttpMethod.Post, new Uri(_options.BaseAddress, "v1/messages"))
+        var parameters = new MessageCreateParams
         {
-            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
-        };
-        message.Headers.Add("x-api-key", _options.ApiKey);
-        message.Headers.Add("anthropic-version", _options.ApiVersion);
-        if (_options.UseServerSideFallback)
-            message.Headers.Add("anthropic-beta", FallbackBeta);
-        message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        return message;
-    }
-
-    internal VisionAdvice ParseResponse(string body, VisionAdviceRequest request)
-    {
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(body);
-            JsonElement root = document.RootElement;
-            string? stopReason = root.TryGetProperty("stop_reason", out JsonElement stop) ? stop.GetString() : null;
-            if (stopReason == "refusal")
-                return VisionAdvice.Failed(Name, "Claude declined the request (stop_reason refusal).");
-            if (stopReason == "max_tokens")
-                return VisionAdvice.Failed(Name, "Claude answer was cut at max_tokens.");
-
-            var text = new StringBuilder();
-            if (root.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array)
+            Model = _options.Model,
+            MaxTokens = _options.MaxTokens,
+            System = AdvicePrompt.SystemPrompt,
+            Messages = [new BetaUserMessageParam { Content = content }],
+            OutputConfig = new BetaOutputConfig
             {
-                foreach (JsonElement block in content.EnumerateArray())
-                {
-                    if (block.TryGetProperty("type", out JsonElement type) && type.GetString() == "text")
-                        text.Append(block.GetProperty("text").GetString());
-                }
-            }
-
-            return AdviceResponseParser.Parse(Name, text.ToString(), request);
-        }
-        catch (JsonException ex)
-        {
-            return VisionAdvice.Failed(Name, "Claude API body is not JSON: " + ex.Message);
-        }
+                Effort = _options.Effort,
+                Format = new BetaJsonOutputFormat { Schema = Schema },
+            },
+        };
+        if (_options.UseServerSideFallback)
+            parameters = parameters with { Betas = [AnthropicBeta.ServerSideFallback2026_07_01], Fallbacks = new Default() };
+        return parameters;
     }
 
-    private static string ReadErrorMessage(string body)
+    internal VisionAdvice ParseResponse(BetaMessage response, VisionAdviceRequest request)
     {
-        try
+        string? stopReason = response.StopReason?.Raw();
+        if (stopReason == "refusal")
         {
-            using JsonDocument document = JsonDocument.Parse(body);
-            if (document.RootElement.TryGetProperty("error", out JsonElement error) && error.TryGetProperty("message", out JsonElement message))
-                return message.GetString() ?? body;
+            string detail = response.StopDetails?.Explanation is { Length: > 0 } explanation ? ": " + Truncate(explanation) : ".";
+            return VisionAdvice.Failed(Name, "Claude declined the request (stop_reason refusal)" + detail);
         }
-        catch (JsonException)
+        if (stopReason == "max_tokens")
+            return VisionAdvice.Failed(Name, "Claude answer was cut at max_tokens.");
+
+        var text = new StringBuilder();
+        foreach (BetaContentBlock block in response.Content)
         {
+            if (block.TryPickText(out BetaTextBlock? textBlock))
+                text.Append(textBlock.Text);
         }
-        return body;
+
+        return AdviceResponseParser.Parse(Name, text.ToString(), request, _sanitizer);
+    }
+
+    public void Dispose() => _client.Dispose();
+
+    private static IReadOnlyDictionary<string, JsonElement> ReadSchema()
+    {
+        using JsonDocument document = JsonDocument.Parse(AdvicePrompt.ResponseSchemaJson);
+        return document.RootElement.EnumerateObject().ToDictionary(x => x.Name, x => x.Value.Clone());
     }
 
     private static string Truncate(string value) => value.Length <= 500 ? value : value[..500] + "...";
