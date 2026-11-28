@@ -772,9 +772,10 @@ public sealed class RunSession
         if (_pendingOutcome is not { Outcome: StuckOutcome outcome } pending)
             return;
         _pendingOutcome = null;
-        if (Services.StuckHandler is not IStuckOutcomeObserver observer)
+        // A zero or negative StuckOutcomeTimeout turns outcome reporting off.
+        if (Services.StuckHandler is not IStuckOutcomeObserver observer || Options.StuckOutcomeTimeout <= TimeSpan.Zero)
             return;
-        TimeSpan limit = Options.StuckOutcomeTimeout > TimeSpan.Zero ? Options.StuckOutcomeTimeout : TimeSpan.Zero;
+        TimeSpan limit = Options.StuckOutcomeTimeout;
         CancellationTokenSource timeout = new(limit, Services.TimeProvider);
         Task? call = null;
         try

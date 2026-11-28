@@ -56,7 +56,7 @@ public sealed record RunOptions
 
     /// <summary>
     /// Longest one <see cref="Interfaces.IStuckOutcomeObserver.OnOutcomeAsync"/> call may hold the session; past it the
-    /// session moves on (the call is cancelled and abandoned).
+    /// session moves on (the call is cancelled and abandoned). Zero or negative: the observer is never called.
     /// </summary>
     public TimeSpan StuckOutcomeTimeout { get; init; } = TimeSpan.FromSeconds(5);
 

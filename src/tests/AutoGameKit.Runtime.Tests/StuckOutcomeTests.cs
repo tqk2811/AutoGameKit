@@ -158,6 +158,18 @@ public class StuckOutcomeTests
     }
 
     [Fact]
+    public async Task ZeroOutcomeTimeout_NeverCallsTheObserver()
+    {
+        ObservingHandler handler = new(_ => StuckResolution.JumpTo(null, "ok"));
+
+        RunResult result = await CreateSession(handler, options: new RunOptions { StuckOutcomeTimeout = TimeSpan.Zero }).RunAsync(Token);
+
+        Assert.Equal(SessionState.Completed, result.State);
+        Assert.Equal(1, handler.Calls);
+        Assert.Empty(handler.Outcomes);
+    }
+
+    [Fact]
     public async Task HangingObserver_IsAbandonedAfterTheTimeout()
     {
         ObservingHandler handler = new(_ => StuckResolution.JumpTo(null, "ok")) { Hang = true };
