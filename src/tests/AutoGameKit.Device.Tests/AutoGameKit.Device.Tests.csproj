@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\AutoGameKit.Device\AutoGameKit.Device.csproj" />
+	</ItemGroup>
+
+</Project>

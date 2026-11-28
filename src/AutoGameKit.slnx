@@ -1,6 +1,8 @@
 <Solution>
   <Folder Name="/tests/">
     <Project Path="tests/AutoGameKit.Core.Tests/AutoGameKit.Core.Tests.csproj" />
+    <Project Path="tests/AutoGameKit.Device.Tests/AutoGameKit.Device.Tests.csproj" />
   </Folder>
   <Project Path="AutoGameKit.Core/AutoGameKit.Core.csproj" />
+  <Project Path="AutoGameKit.Device/AutoGameKit.Device.csproj" />
 </Solution>
