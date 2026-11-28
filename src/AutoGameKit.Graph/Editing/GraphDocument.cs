@@ -22,16 +22,19 @@ namespace AutoGameKit.Graph.Editing;
 /// says what to fix and Runtime refuses to run while <see cref="ValidationReport.HasBlocking"/>.</item>
 /// <item>One undo/redo history for everybody, so the Editor can undo an agent's change. Undo and
 /// redo switch back to stored states; each do/undo/redo is recorded with its author and time.</item>
-/// <item>Thread-safe and lock-free: an edit is applied and validated outside any lock, then the new
-/// state is published with a compare-and-swap. When another change won the race the edit is
-/// applied again on the newer state (edits are pure, so this is safe).</item>
+/// <item>Thread-safe: every writer (execute, undo, redo, revalidate) runs under one write lock, so
+/// the edit is applied and validated once, on the state it sees. Readers take no lock: the state
+/// is an immutable value published with <see cref="Volatile"/>, so <see cref="Current"/> and the
+/// other properties never block. Saving the files is done outside the write lock.</item>
 /// </list>
 /// <para>
-/// <see cref="Changed"/> is raised after the state is published, on the thread that made the
-/// change. Changes from two threads may be notified out of order: compare
-/// <see cref="GraphChangedEventArgs.Revision"/> with <see cref="Current"/> instead of assuming the
-/// order. A WPF handler should post to its dispatcher (<c>BeginInvoke</c>). A handler that throws
-/// does not fail the change: the exception goes to <see cref="HandlerFailed"/>.
+/// <see cref="Changed"/> is raised after the write lock is released, in <see cref="GraphChangedEventArgs.Revision"/>
+/// order: events wait in a queue and one thread at a time delivers them, so a handler never sees a
+/// revision older than the one it saw before. The thread that made a change usually delivers it,
+/// but it may deliver changes of other threads too, and may return before its own change is
+/// delivered when another thread is already delivering. A WPF handler should post to its dispatcher
+/// (<c>BeginInvoke</c>). A handler that throws does not fail the change: the exception goes to
+/// <see cref="HandlerFailed"/>.
 /// </para>
 /// <para>
 /// The document listens to <see cref="CommandRegistry.DefinitionsChanged"/> and revalidates when a
@@ -46,6 +49,12 @@ public sealed class GraphDocument : IDisposable
     private readonly GraphDocumentOptions _options;
     // Serializes saves so two of them never write the same files at once; edits do not take it.
     private readonly Lock _saveLock = new();
+    // Serializes every writer of _state; readers use Volatile.Read and never take it.
+    private readonly Lock _writeLock = new();
+    // Changes waiting to be delivered, in revision order (enqueued under _writeLock).
+    private readonly Lock _notifyLock = new();
+    private readonly Queue<GraphChangedEventArgs> _pending = new();
+    private bool _delivering;
     private DocumentState _state;
 
     /// <param name="project">Initial state; immutable, so it is kept as is.</param>
@@ -62,6 +71,8 @@ public sealed class GraphDocument : IDisposable
         _options = options ?? GraphDocumentOptions.Default;
         if (_options.MaxUndoCount < 1)
             throw new ArgumentOutOfRangeException(nameof(options), _options.MaxUndoCount, "MaxUndoCount must be at least 1.");
+        if (_options.MaxHistoryCount < 1)
+            throw new ArgumentOutOfRangeException(nameof(options), _options.MaxHistoryCount, "MaxHistoryCount must be at least 1.");
 
         ProjectSnapshot initial = new() { Project = project, Report = _validator.Validate(project), Revision = 0 };
         _state = new DocumentState
@@ -76,12 +87,19 @@ public sealed class GraphDocument : IDisposable
         Registry.DefinitionsChanged += OnDefinitionsChanged;
     }
 
-    /// <summary>Opens a project folder, validating template paths against the files in it.</summary>
+    /// <summary>
+    /// Opens a project folder, validating template paths against the files in the document's
+    /// current <see cref="Folder"/> (which <see cref="Save(ProjectFolder)"/> may change).
+    /// </summary>
     public static GraphDocument Open(ProjectFolder folder, CommandRegistry registry, TimeProvider? timeProvider = null,
         GraphDocumentOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(folder);
-        return new GraphDocument(folder.Load(), new GraphValidator(registry, folder.AssetExists), folder, timeProvider, options);
+        GraphDocument? document = null;
+        // Until the document exists (first validation) the folder being opened is the one to look in.
+        GraphValidator validator = new(registry, path => (document is null ? folder : document.Folder)?.AssetExists(path) ?? true);
+        document = new GraphDocument(folder.Load(), validator, folder, timeProvider, options);
+        return document;
     }
 
     /// <summary>Raised after every applied do, undo, redo and revalidation. See the class remarks about threads.</summary>
@@ -133,18 +151,21 @@ public sealed class GraphDocument : IDisposable
         }
     }
 
-    /// <summary>The change history, oldest first.</summary>
+    /// <summary>The change history, oldest first (at most <see cref="GraphDocumentOptions.MaxHistoryCount"/> lines).</summary>
     public IReadOnlyList<EditRecord> History => Volatile.Read(ref _state).History;
 
     /// <summary>
     /// Applies an edit. Fails only when the edit throws <see cref="GraphEditException"/>; other
-    /// exceptions propagate. Either way a failed edit leaves the document unchanged.
+    /// exceptions propagate. Either way a failed edit leaves the document unchanged. An edit that
+    /// changes nothing is reported as applied but adds no undo step, no revision and no
+    /// <see cref="Changed"/> event (the result has no record).
     /// </summary>
     public EditResult Execute(IGraphEdit edit, EditAuthor author)
     {
         ArgumentNullException.ThrowIfNull(edit);
         ArgumentNullException.ThrowIfNull(author);
-        while (true)
+        EditResult result;
+        lock (_writeLock)
         {
             DocumentState state = Volatile.Read(ref _state);
             GraphEditContext context = new(Registry);
@@ -158,22 +179,29 @@ public sealed class GraphDocument : IDisposable
                 return new EditResult { Applied = false, Error = ex.Message, Snapshot = state.Current };
             }
 
+            if (ReferenceEquals(project, state.Current.Project))
+            {
+                return new EditResult
+                {
+                    Applied = true,
+                    Warnings = context.Warnings,
+                    AddedNodes = context.AddedNodes,
+                    Snapshot = state.Current,
+                };
+            }
+
             ValidationReport report = _validator.Validate(project, state.Current.Report);
             DateTimeOffset now = _timeProvider.GetUtcNow();
             (ProjectSnapshot snapshot, EditRecord record) = NextSnapshot(state, project, report, EditAction.Do, edit, author, now);
             HistoryEntry entry = new(edit, state.Current.Project, project, author, now);
-            DocumentState next = state with
+            Publish(state with
             {
                 Current = snapshot,
                 Undo = PushUndo(state.Undo, entry, state.Redo.IsEmpty),
                 Redo = ImmutableStack<HistoryEntry>.Empty,
-                History = state.History.Add(record),
-            };
-            if (!TryPublish(state, next))
-                continue;
-
-            Notify(new GraphChangedEventArgs(snapshot, record));
-            return new EditResult
+                History = AddHistory(state.History, record),
+            }, new GraphChangedEventArgs(snapshot, record));
+            result = new EditResult
             {
                 Applied = true,
                 Record = record,
@@ -183,13 +211,16 @@ public sealed class GraphDocument : IDisposable
                 Snapshot = snapshot,
             };
         }
+        DeliverChanges();
+        return result;
     }
 
     /// <summary>Goes back to the state before the last applied edit, whoever made it.</summary>
     public EditResult Undo(EditAuthor author)
     {
         ArgumentNullException.ThrowIfNull(author);
-        while (true)
+        EditResult result;
+        lock (_writeLock)
         {
             DocumentState state = Volatile.Read(ref _state);
             if (state.Undo.IsEmpty)
@@ -198,23 +229,25 @@ public sealed class GraphDocument : IDisposable
             HistoryEntry entry = state.Undo[^1];
             ValidationReport report = _validator.Validate(entry.Before, state.Current.Report);
             (ProjectSnapshot snapshot, EditRecord record) = NextSnapshot(state, entry.Before, report, EditAction.Undo, entry.Edit, author, _timeProvider.GetUtcNow());
-            DocumentState next = state with
+            Publish(state with
             {
                 Current = snapshot,
                 Undo = state.Undo.RemoveAt(state.Undo.Count - 1),
                 Redo = state.Redo.Push(entry),
-                History = state.History.Add(record),
-            };
-            if (TryPublish(state, next))
-                return Done(state, snapshot, record);
+                History = AddHistory(state.History, record),
+            }, new GraphChangedEventArgs(snapshot, record));
+            result = Done(state, snapshot, record);
         }
+        DeliverChanges();
+        return result;
     }
 
     /// <summary>Goes forward to the state an undone edit produced.</summary>
     public EditResult Redo(EditAuthor author)
     {
         ArgumentNullException.ThrowIfNull(author);
-        while (true)
+        EditResult result;
+        lock (_writeLock)
         {
             DocumentState state = Volatile.Read(ref _state);
             if (state.Redo.IsEmpty)
@@ -223,16 +256,17 @@ public sealed class GraphDocument : IDisposable
             HistoryEntry entry = state.Redo.Peek();
             ValidationReport report = _validator.Validate(entry.After, state.Current.Report);
             (ProjectSnapshot snapshot, EditRecord record) = NextSnapshot(state, entry.After, report, EditAction.Redo, entry.Edit, author, _timeProvider.GetUtcNow());
-            DocumentState next = state with
+            Publish(state with
             {
                 Current = snapshot,
                 Undo = TrimUndo(state.Undo.Add(entry)),
                 Redo = state.Redo.Pop(),
-                History = state.History.Add(record),
-            };
-            if (TryPublish(state, next))
-                return Done(state, snapshot, record);
+                History = AddHistory(state.History, record),
+            }, new GraphChangedEventArgs(snapshot, record));
+            result = Done(state, snapshot, record);
         }
+        DeliverChanges();
+        return result;
     }
 
     /// <summary>
@@ -242,19 +276,11 @@ public sealed class GraphDocument : IDisposable
     /// </summary>
     public ProjectSnapshot Revalidate()
     {
-        while (true)
-        {
-            DocumentState state = Volatile.Read(ref _state);
-            ProjectSnapshot snapshot = state.Current with
-            {
-                Report = _validator.Validate(state.Current.Project),
-                Revision = state.Current.Revision + 1,
-            };
-            if (!TryPublish(state, state with { Current = snapshot }))
-                continue;
-            Notify(new GraphChangedEventArgs(snapshot, null));
-            return snapshot;
-        }
+        ProjectSnapshot snapshot;
+        lock (_writeLock)
+            snapshot = RevalidateLocked();
+        DeliverChanges();
+        return snapshot;
     }
 
     /// <summary>Stops listening to the registry. The document stays readable and editable.</summary>
@@ -270,6 +296,8 @@ public sealed class GraphDocument : IDisposable
     /// <summary>
     /// Saves the current snapshot to <paramref name="folder"/>, which becomes <see cref="Folder"/>.
     /// Edits made while the files are written are not blocked; they leave the document dirty.
+    /// When the folder is a different one the document is validated again, because template files
+    /// are looked up in the new folder.
     /// </summary>
     public void Save(ProjectFolder folder)
     {
@@ -278,13 +306,15 @@ public sealed class GraphDocument : IDisposable
         {
             ProjectModel project = Current.Project;
             folder.Save(project);
-            while (true)
+            lock (_writeLock)
             {
                 DocumentState state = Volatile.Read(ref _state);
-                if (TryPublish(state, state with { SavedProject = project, Folder = folder }))
-                    return;
+                Volatile.Write(ref _state, state with { SavedProject = project, Folder = folder });
+                if (!ReferenceEquals(state.Folder, folder))
+                    RevalidateLocked();
             }
         }
+        DeliverChanges();
     }
 
     private void OnDefinitionsChanged(object? sender, EventArgs e) => Revalidate();
@@ -306,7 +336,6 @@ public sealed class GraphDocument : IDisposable
 
     private EditResult Done(DocumentState before, ProjectSnapshot snapshot, EditRecord record)
     {
-        Notify(new GraphChangedEventArgs(snapshot, record));
         return new EditResult
         {
             Applied = true,
@@ -324,16 +353,79 @@ public sealed class GraphDocument : IDisposable
             && move.IsSameNode(previousMove) && previous.Author == entry.Author
             && entry.Time - previous.Time is var elapsed && elapsed >= TimeSpan.Zero && elapsed <= _options.MoveMergeWindow)
         {
+            // Dragged back to where it started: nothing left to undo.
+            if (IsSameNodeState(previous.Before, entry.After, move))
+                return undo.RemoveAt(undo.Count - 1);
             return undo.SetItem(undo.Count - 1, entry with { Before = previous.Before });
         }
         return TrimUndo(undo.Add(entry));
     }
 
+    private static bool IsSameNodeState(ProjectModel before, ProjectModel after, MoveNodeEdit move)
+    {
+        try
+        {
+            return before.GetGraph(move.Module).FindNode(move.NodeId) is { } old && old == after.GetGraph(move.Module).FindNode(move.NodeId);
+        }
+        catch (KeyNotFoundException)
+        {
+            return false;
+        }
+    }
+
     private ImmutableList<HistoryEntry> TrimUndo(ImmutableList<HistoryEntry> undo)
         => undo.Count > _options.MaxUndoCount ? undo.RemoveRange(0, undo.Count - _options.MaxUndoCount) : undo;
 
-    private bool TryPublish(DocumentState expected, DocumentState next)
-        => ReferenceEquals(Interlocked.CompareExchange(ref _state, next, expected), expected);
+    // Called under _writeLock: publishes the state and queues its change for DeliverChanges.
+    private void Publish(DocumentState next, GraphChangedEventArgs change)
+    {
+        Volatile.Write(ref _state, next);
+        lock (_notifyLock)
+            _pending.Enqueue(change);
+    }
+
+    // Called under _writeLock.
+    private ProjectSnapshot RevalidateLocked()
+    {
+        DocumentState state = Volatile.Read(ref _state);
+        ProjectSnapshot snapshot = state.Current with
+        {
+            Report = _validator.Validate(state.Current.Project),
+            Revision = state.Current.Revision + 1,
+        };
+        Publish(state with { Current = snapshot }, new GraphChangedEventArgs(snapshot, null));
+        return snapshot;
+    }
+
+    // Called outside _writeLock. One thread at a time empties the queue, so handlers see revisions in order.
+    private void DeliverChanges()
+    {
+        lock (_notifyLock)
+        {
+            if (_delivering)
+                return;
+            _delivering = true;
+        }
+        while (true)
+        {
+            GraphChangedEventArgs? change;
+            lock (_notifyLock)
+            {
+                if (!_pending.TryDequeue(out change))
+                {
+                    _delivering = false;
+                    return;
+                }
+            }
+            Notify(change);
+        }
+    }
+
+    private ImmutableList<EditRecord> AddHistory(ImmutableList<EditRecord> history, EditRecord record)
+    {
+        history = history.Add(record);
+        return history.Count > _options.MaxHistoryCount ? history.RemoveRange(0, history.Count - _options.MaxHistoryCount) : history;
+    }
 
     private static IReadOnlyList<GraphIssue> Introduced(ValidationReport before, ValidationReport after)
     {

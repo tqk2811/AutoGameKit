@@ -151,4 +151,32 @@ public class CommandRegistryTests
         public override IReadOnlyList<ParameterDefinition> Parameters { get; } =
             [new() { Name = "e", DisplayName = "e", Kind = ParameterKind.Enum }];
     }
+
+    [Fact]
+    public void RegisterAssembly_FailureOfOneDefinition_RaisesEventForTheRestAndRethrowsTheOriginalError()
+    {
+        // flow.entry is taken by another type, so the scan of the Graph assembly fails after callModule is added.
+        CommandRegistry registry = new();
+        registry.Register(new ConfiguredTestCommand(EntryCommand.Id));
+        int raised = 0;
+        registry.DefinitionsChanged += (_, _) => raised++;
+
+        Assert.Throws<InvalidOperationException>(() => registry.RegisterAssembly(typeof(CommandRegistry).Assembly));
+
+        Assert.Equal(1, raised);
+        Assert.True(registry.Contains(CallModuleCommand.Id));
+    }
+
+    [Fact]
+    public void RegisterAssembly_FailureAndFailingHandler_ReportBothInOneAggregate()
+    {
+        CommandRegistry registry = new();
+        registry.Register(new ConfiguredTestCommand(EntryCommand.Id));
+        registry.DefinitionsChanged += (_, _) => throw new FormatException("handler");
+
+        AggregateException error = Assert.Throws<AggregateException>(() => registry.RegisterAssembly(typeof(CommandRegistry).Assembly));
+
+        Assert.Contains(error.InnerExceptions, x => x is InvalidOperationException);
+        Assert.Contains(error.InnerExceptions, x => x is FormatException);
+    }
 }

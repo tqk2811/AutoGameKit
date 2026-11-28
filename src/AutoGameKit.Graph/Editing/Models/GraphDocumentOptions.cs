@@ -7,6 +7,9 @@ public sealed record GraphDocumentOptions
     /// <summary>Undo steps kept; the oldest are dropped beyond it. Must be at least 1.</summary>
     public int MaxUndoCount { get; init; } = 500;
 
+    /// <summary>History lines kept (<c>GraphDocument.History</c>); the oldest are dropped beyond it. Must be at least 1.</summary>
+    public int MaxHistoryCount { get; init; } = 1000;
+
     /// <summary>
     /// A <c>MoveNodeEdit</c> by the same author on the same node within this time of the previous
     /// one replaces that undo step instead of adding one, so dragging a node does not flood the

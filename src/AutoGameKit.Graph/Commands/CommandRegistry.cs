@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using AutoGameKit.Graph.Commands.Interfaces;
 using AutoGameKit.Graph.Commands.Models;
 
@@ -60,16 +61,33 @@ public sealed class CommandRegistry
             .OrderBy(x => x.FullName, StringComparer.Ordinal)
             .ToList();
         bool added = false;
+        Exception? failure = null;
         try
         {
             foreach (Type type in types)
                 added |= TryAdd((ICommandDefinition)Activator.CreateInstance(type)!);
         }
-        finally
+        catch (Exception ex)
         {
-            if (added)
-                OnDefinitionsChanged();
+            failure = ex;
         }
+
+        // The definitions registered before the failure are kept, so listeners must hear about them.
+        // The original failure is never hidden by a failing handler: both are reported together.
+        if (added)
+        {
+            try
+            {
+                OnDefinitionsChanged();
+            }
+            catch (AggregateException handlers) when (failure is not null)
+            {
+                throw new AggregateException("Registering the assembly failed and a DefinitionsChanged handler failed too.",
+                    [failure, .. handlers.InnerExceptions]);
+            }
+        }
+        if (failure is not null)
+            ExceptionDispatchInfo.Capture(failure).Throw();
         return types.Count;
     }
 

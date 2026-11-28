@@ -52,7 +52,12 @@ public abstract class GraphEdit : IGraphEdit
     {
         GraphModel graph = GetGraph(project, module);
         int index = GetNodeIndex(graph, nodeId, module);
-        return project.WithGraph(module, graph with { Nodes = graph.Nodes.SetItem(index, change(graph.Nodes[index])) });
+        GraphNode node = graph.Nodes[index];
+        GraphNode changed = change(node);
+        // Nothing changed: return the same project so the document sees a no-op edit.
+        if (changed == node)
+            return project;
+        return project.WithGraph(module, graph with { Nodes = graph.Nodes.SetItem(index, changed) });
     }
 
     protected static ImmutableArray<VariableDefinition> GetVariables(ProjectModel project, string? module)

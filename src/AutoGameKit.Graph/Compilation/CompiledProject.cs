@@ -1,7 +1,9 @@
 using System.Collections.Frozen;
 using AutoGameKit.Graph.Commands;
+using AutoGameKit.Graph.Commands.BuiltIn;
 using AutoGameKit.Graph.Editing.Models;
 using AutoGameKit.Graph.Models;
+using AutoGameKit.Graph.Validation;
 
 namespace AutoGameKit.Graph.Compilation;
 
@@ -31,12 +33,18 @@ public sealed class CompiledProject
     /// <summary>Compiled modules by name, case-insensitive like <see cref="ProjectModel.Modules"/>.</summary>
     public FrozenDictionary<string, CompiledGraph> Modules { get; }
 
-    /// <summary>Compiles a snapshot that has no blocking issue.</summary>
-    /// <exception cref="InvalidOperationException">The snapshot report has blocking issues: Runtime must not run it.</exception>
+    /// <summary>
+    /// Compiles a snapshot that has no blocking issue. The report of the snapshot is trusted only
+    /// when it was made with <paramref name="registry"/>; otherwise the project is validated again
+    /// with it (the compiled project then carries that fresh report).
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The project has blocking issues: Runtime must not run it.</exception>
     public static CompiledProject Compile(ProjectSnapshot snapshot, CommandRegistry registry)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(registry);
+        if (!ReferenceEquals(snapshot.Report.Validator?.Registry, registry))
+            snapshot = snapshot with { Report = new GraphValidator(registry).Validate(snapshot.Project) };
         if (snapshot.Report.HasBlocking)
         {
             throw new InvalidOperationException(
@@ -46,6 +54,19 @@ public sealed class CompiledProject
         CompiledGraph graph = CompiledGraph.Compile(null, snapshot.Project.Graph, registry);
         FrozenDictionary<string, CompiledGraph> modules = snapshot.Project.Modules.Values.ToFrozenDictionary(
             x => x.Name, x => CompiledGraph.Compile(x.Name, x.Graph, registry), StringComparer.OrdinalIgnoreCase);
+
+        // Module calls point at compiled graphs, which may call each other, so link after all exist.
+        foreach (CompiledGraph compiled in modules.Values.Prepend(graph))
+        {
+            foreach (CompiledNode node in compiled.Nodes.Values)
+            {
+                if (node.Node.Type == CallModuleCommand.Id && CallModuleCommand.GetModuleName(node.Node) is string name
+                    && modules.TryGetValue(name, out CompiledGraph? called))
+                {
+                    node.CalledModule = called;
+                }
+            }
+        }
         return new CompiledProject(snapshot, graph, modules);
     }
 }

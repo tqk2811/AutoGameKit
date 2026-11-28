@@ -1,7 +1,11 @@
+using System.Text.Json;
 using AutoGameKit.Graph.Commands;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
 using AutoGameKit.Graph.Helpers;
+using AutoGameKit.Graph.Models;
+using AutoGameKit.Graph.Validation.Enums;
+using AutoGameKit.Graph.Validation.Models;
 
 namespace AutoGameKit.Graph.Tests.Fakes;
 
@@ -67,6 +71,38 @@ public sealed class SetVariableTestCommand : CommandDefinition
 
     protected override IReadOnlyList<BranchDefinition> Branches { get; } =
         [new() { Id = BranchIds.Next, DisplayName = "Tiếp" }];
+}
+
+/// <summary>A plugin with a bug: throws from <c>GetBranches</c> or <c>Validate</c>. Constructor argument, so scanning skips it.</summary>
+public sealed class ThrowingTestCommand(string typeId, bool inBranches) : CommandDefinition
+{
+    public override string TypeId => typeId;
+
+    public override string DisplayName => typeId;
+
+    public override string Group => "vendor";
+
+    public override IReadOnlyList<BranchDefinition>? GetBranches(GraphNode node, ProjectModel project)
+        => inBranches ? throw new InvalidOperationException("branches bug") : [];
+
+    public override IEnumerable<GraphIssue> Validate(NodeValidationContext context)
+        => inBranches ? [] : throw new InvalidOperationException("validate bug");
+}
+
+/// <summary>Reports an issue while the project setting "strict" is true: its result depends on Settings.</summary>
+public sealed class SettingsReadingTestCommand(string typeId) : CommandDefinition
+{
+    public override string TypeId => typeId;
+
+    public override string DisplayName => typeId;
+
+    public override string Group => "vendor";
+
+    public override IEnumerable<GraphIssue> Validate(NodeValidationContext context)
+    {
+        if (context.Project.Settings.TryGetValue("strict", out JsonElement value) && value.ValueKind == JsonValueKind.True)
+            yield return context.CreateIssue(IssueCode.Custom, "strict mode");
+    }
 }
 
 /// <summary>Needs a constructor argument, so assembly scanning skips it.</summary>
