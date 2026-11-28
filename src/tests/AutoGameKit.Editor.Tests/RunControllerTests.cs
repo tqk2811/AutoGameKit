@@ -108,6 +108,38 @@ public sealed class RunControllerTests
     }
 
     [Fact]
+    public async Task ClosingTheProject_StopsTheRunAndDropsItsSteps()
+    {
+        using EditorFixture fixture = new();
+        GraphViewModel graph = fixture.Graph;
+        fixture.Main.AddNode(fixture.Main.Palette.First(x => x.TypeId == WaitCommand.Id), new Point(200, 0));
+        NodeViewModel wait = graph.Nodes.Single(x => x.Model.Type == WaitCommand.Id);
+        fixture.Session.Execute(new SetParameterEdit(null, wait.Id, WaitCommand.DurationParameter, Graph.Helpers.JsonValues.From(60_000)));
+        graph.Connect(graph.FindNode("start")!.Output[0], wait.Input[0]);
+        await using RunController runs = new(fixture.Session, () => new EditorSettings(), [new FakeDeviceProvider()]);
+        TaskCompletionSource waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int afterClose = 0;
+        bool closed = false;
+        runs.StepStarted += (_, e) =>
+        {
+            if (Volatile.Read(ref closed))
+                Interlocked.Increment(ref afterClose);
+            if (e.NodeId == wait.Id)
+                waiting.TrySetResult();
+        };
+        await runs.StartAsync(FakeDeviceProvider.Device, cancellationToken: TestContext.Current.CancellationToken);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        Volatile.Write(ref closed, true);
+        fixture.Session.Close();
+
+        await runs.WaitAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.False(runs.IsRunning);
+        Assert.Equal(0, Volatile.Read(ref afterClose));
+        Assert.Contains(runs.Log, x => x.Message.Contains("closed or replaced"));
+    }
+
+    [Fact]
     public void ModuleAsEntry_IsAValidProjectGraph()
     {
         ProjectModel project = EditorSession.CreateProject("p").WithModule(ModuleModel.Create("Login") with

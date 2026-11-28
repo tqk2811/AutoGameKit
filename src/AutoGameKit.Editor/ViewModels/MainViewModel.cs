@@ -433,6 +433,8 @@ public sealed partial class MainViewModel : ObservableObject
     private void OnDocumentReplaced()
     {
         _shownRevision = -1;
+        // A run of the previous project is being stopped (RunController); never highlight its nodes here.
+        _runningNode = null;
         OnPropertyChanged(nameof(HasProject));
         OnPropertyChanged(nameof(Document));
         if (_session.Document is { } document)

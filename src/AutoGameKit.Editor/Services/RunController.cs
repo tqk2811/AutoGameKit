@@ -43,6 +43,7 @@ public sealed class RunController : IAsyncDisposable
     private RunCoordinator? _coordinator;
     private Task? _run;
     private string? _selectedDeviceKey;
+    private GraphDocument? _runDocument;
 
     /// <param name="providers">Device providers (Android, Windows); the manager built on them is owned.</param>
     public RunController(EditorSession session, Func<EditorSettings> settings, IEnumerable<IDeviceProvider> providers,
@@ -53,6 +54,7 @@ public sealed class RunController : IAsyncDisposable
         _devices = new DeviceManager(providers);
         _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
         _agents = new AgentHandlerFactory(_loggerFactory);
+        _session.DocumentReplaced += OnDocumentReplaced;
     }
 
     public event EventHandler<StepEventArgs>? StepStarted;
@@ -123,6 +125,7 @@ public sealed class RunController : IAsyncDisposable
                 throw new InvalidOperationException("A run is already in progress.");
             cts = _cts = new CancellationTokenSource();
             _run = starting.Task;
+            _runDocument = document;
         }
 
         TemplateStore? templates = null;
@@ -158,7 +161,12 @@ public sealed class RunController : IAsyncDisposable
 
             RunCoordinator coordinator = new(_devices, _session.Catalog.Executors, services);
             coordinator.SessionCreated += (_, e) => LastSession = e.Session;
-            coordinator.StepStarted += (_, e) => StepStarted?.Invoke(this, e);
+            coordinator.StepStarted += (_, e) =>
+            {
+                // Steps of a run whose project was closed or replaced must not highlight the new project.
+                if (IsRunOfOpenDocument)
+                    StepStarted?.Invoke(this, e);
+            };
             coordinator.StepCompleted += OnStepCompleted;
             coordinator.StateChanged += (_, e) => AddLog("info", $"{e.Session.DeviceKey}: {e.Previous} -> {e.Current}");
             coordinator.StuckHandled += (_, e) => AddLog("warn",
@@ -220,6 +228,7 @@ public sealed class RunController : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _session.DocumentReplaced -= OnDocumentReplaced;
         Stop();
         Task run = WaitAsync();
         // Devices are only released once the run (or the start) really ended: never under a running command.
@@ -256,8 +265,31 @@ public sealed class RunController : IAsyncDisposable
         return project with { Graph = graph };
     }
 
+    private bool IsRunOfOpenDocument
+    {
+        get
+        {
+            lock (_sync)
+                return ReferenceEquals(_runDocument, _session.Document);
+        }
+    }
+
+    /// <summary>The project of the run was closed or replaced: the run is stopped (its graph is gone from the Editor).</summary>
+    private void OnDocumentReplaced(object? sender, EventArgs e)
+    {
+        bool stale;
+        lock (_sync)
+            stale = _cts is not null && !ReferenceEquals(_runDocument, _session.Document);
+        if (!stale)
+            return;
+        AddLog("warn", "The project was closed or replaced: stopping the run.");
+        Stop();
+    }
+
     private void OnStepCompleted(object? sender, StepEventArgs e)
     {
+        if (!IsRunOfOpenDocument)
+            return;
         if (e.Record is StepRecord record)
         {
             string level = record.Error is not null ? "error" : record.Stuck is not null ? "warn" : "step";
