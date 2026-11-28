@@ -7,6 +7,7 @@ using AutoGameKit.Graph.Editing.Models;
 using AutoGameKit.Runtime.Enums;
 using AutoGameKit.Runtime.Executors;
 using AutoGameKit.Runtime.Models;
+using Microsoft.Extensions.Logging;
 
 namespace AutoGameKit.Runtime;
 
@@ -15,7 +16,8 @@ namespace AutoGameKit.Runtime;
 /// <see cref="RunSession"/> per device, in parallel through <see cref="DeviceManager.RunOnEachAsync"/>.
 /// A failing device does not stop the others. Sessions can be paused/stopped one by one or all together.
 /// <para>
-/// Session events are forwarded (with the session in the args) so the Editor subscribes once.
+/// Session events are forwarded (with the session in the args) so the Editor subscribes once; a failing
+/// subscriber is logged and never stops the other subscribers nor the run.
 /// Neither the device manager nor the devices are owned.
 /// </para>
 /// </summary>
@@ -26,6 +28,7 @@ public sealed class RunCoordinator
     private readonly Dictionary<string, RunSession> _sessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _active = new(StringComparer.Ordinal);
     private readonly Lock _sync = new();
+    private readonly ILogger _logger;
 
     public RunCoordinator(DeviceManager devices, ExecutorRegistry executors, RuntimeServices? services = null, RunOptions? options = null)
     {
@@ -33,6 +36,7 @@ public sealed class RunCoordinator
         _executors = executors ?? throw new ArgumentNullException(nameof(executors));
         Services = services ?? new RuntimeServices();
         Options = options ?? RunOptions.Default;
+        _logger = Services.LoggerFactory.CreateLogger("AutoGameKit.Runtime.RunCoordinator");
     }
 
     public RuntimeServices Services { get; }
@@ -101,22 +105,23 @@ public sealed class RunCoordinator
                 if (_active.Contains(device.Info.Key))
                     throw new InvalidOperationException($"{device.Info.Key} already has a running session.");
             }
+            // Build every session before registering any: a constructor failing leaves no device marked active.
             foreach (IDevice device in list)
+                created.Add(new RunSession(project, device, _executors, Services, Options));
+            foreach (RunSession session in created)
             {
-                RunSession session = new(project, device, _executors, Services, Options);
                 Attach(session);
-                _sessions[device.Info.Key] = session;
-                _active.Add(device.Info.Key);
-                created.Add(session);
+                _sessions[session.DeviceKey] = session;
+                _active.Add(session.DeviceKey);
             }
         }
-        foreach (RunSession session in created)
-            SessionCreated?.Invoke(this, new SessionEventArgs(session));
-
         Dictionary<string, RunSession> byKey = created.ToDictionary(x => x.DeviceKey, StringComparer.Ordinal);
         IReadOnlyList<DeviceRunResult> runs;
         try
         {
+            // Inside the try: whatever happens from here on, the devices are released below.
+            foreach (RunSession session in created)
+                Raise(SessionCreated, new SessionEventArgs(session));
             runs = await _devices.RunOnEachAsync(list, (device, token) => byKey[device.Info.Key].RunAsync(token), maxParallel, cancellationToken);
         }
         finally
@@ -161,9 +166,27 @@ public sealed class RunCoordinator
 
     private void Attach(RunSession session)
     {
-        session.StepStarted += (_, e) => StepStarted?.Invoke(this, e);
-        session.StepCompleted += (_, e) => StepCompleted?.Invoke(this, e);
-        session.StateChanged += (_, e) => StateChanged?.Invoke(this, e);
-        session.StuckHandled += (_, e) => StuckHandled?.Invoke(this, e);
+        session.StepStarted += (_, e) => Raise(StepStarted, e);
+        session.StepCompleted += (_, e) => Raise(StepCompleted, e);
+        session.StateChanged += (_, e) => Raise(StateChanged, e);
+        session.StuckHandled += (_, e) => Raise(StuckHandled, e);
+    }
+
+    // Each subscriber on its own: one throwing (Editor, logger) must not skip the others or break the run.
+    private void Raise<T>(EventHandler<T>? handler, T args)
+    {
+        if (handler is null)
+            return;
+        foreach (EventHandler<T> listener in handler.GetInvocationList().Cast<EventHandler<T>>())
+        {
+            try
+            {
+                listener(this, args);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "A run coordinator event handler failed.");
+            }
+        }
     }
 }

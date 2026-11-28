@@ -121,29 +121,90 @@ public class RunCoordinatorTests
     }
 
     [Fact]
-    public async Task MaxParallel_QueuesDevices_AndStopAllStopsTheQueuedOnesToo()
+    public async Task MaxParallel_RunsTheDevicesOneAtATime()
+    {
+        // Each session blocks at x until stopped; it is stopped only once it is the single one running, and the next
+        // one may start only after that. No sleep: the order is driven by the events themselves.
+        RunCoordinator coordinator = CreateCoordinator();
+        FakeDevice[] devices = [new("a"), new("b"), new("c")];
+        int running = 0;
+        int maxRunning = 0;
+        coordinator.StateChanged += (_, e) =>
+        {
+            if (e.Previous == SessionState.Pending && e.Current == SessionState.Running)
+            {
+                int now = Interlocked.Increment(ref running);
+                InterlockedMax(ref maxRunning, now);
+            }
+            else if (e.Current is SessionState.Stopped or SessionState.Completed or SessionState.Faulted or SessionState.Stuck or SessionState.DeviceLost)
+            {
+                Interlocked.Decrement(ref running);
+            }
+        };
+        coordinator.StepStarted += (_, e) =>
+        {
+            if (e.NodeId == "x")
+                e.Session.Stop();
+        };
+
+        IReadOnlyList<RunResult> results = await coordinator.RunAsync(Compile(Blocking()), devices, maxParallel: 1, cancellationToken: Token)
+            .WaitAsync(TimeSpan.FromSeconds(20), Token);
+
+        Assert.All(results, x => Assert.Equal(SessionState.Stopped, x.State));
+        Assert.Equal(1, Volatile.Read(ref maxRunning));
+    }
+
+    [Fact]
+    public async Task StopAll_StopsTheQueuedDevicesToo()
     {
         RunCoordinator coordinator = CreateCoordinator();
         FakeDevice[] devices = [new("a"), new("b"), new("c")];
         TaskCompletionSource oneBlocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        int concurrent = 0;
         coordinator.StepStarted += (_, e) =>
         {
             if (e.NodeId == "x")
-            {
-                Interlocked.Increment(ref concurrent);
                 oneBlocked.TrySetResult();
-            }
         };
 
         Task<IReadOnlyList<RunResult>> run = coordinator.RunAsync(Compile(Blocking()), devices, maxParallel: 1, cancellationToken: Token);
         await oneBlocked.Task.WaitAsync(TimeSpan.FromSeconds(10), Token);
-        await Task.Delay(50, Token);
-        Assert.Equal(1, Volatile.Read(ref concurrent));
         coordinator.StopAll();
         IReadOnlyList<RunResult> results = await run.WaitAsync(TimeSpan.FromSeconds(10), Token);
 
         Assert.All(results, x => Assert.Equal(SessionState.Stopped, x.State));
+    }
+
+    [Fact]
+    public async Task AThrowingSessionCreatedHandler_NeitherBreaksTheRun_NorKeepsTheDeviceBusy()
+    {
+        RunCoordinator coordinator = CreateCoordinator();
+        FakeDevice device = new();
+        List<string> seen = [];
+        coordinator.SessionCreated += (_, _) => throw new InvalidOperationException("listener bug");
+        coordinator.SessionCreated += (_, e) => seen.Add(e.Session.DeviceKey);
+        ProjectModel project = Counting(nameof(AThrowingSessionCreatedHandler_NeitherBreaksTheRun_NorKeepsTheDeviceBusy), 1);
+
+        IReadOnlyList<RunResult> first = await coordinator.RunAsync(Compile(project), [device], cancellationToken: Token);
+        IReadOnlyList<RunResult> again = await coordinator.RunAsync(Compile(project with { Name = project.Name + "2" }), [device], cancellationToken: Token);
+
+        Assert.Equal(SessionState.Completed, Assert.Single(first).State);
+        Assert.Equal(SessionState.Completed, Assert.Single(again).State);
+        Assert.Equal([device.Info.Key, device.Info.Key], seen);
+    }
+
+    [Fact]
+    public async Task AThrowingForwardedEventHandler_DoesNotSkipTheOtherSubscribers()
+    {
+        RunCoordinator coordinator = CreateCoordinator();
+        ConcurrentQueue<string> steps = [];
+        coordinator.StepStarted += (_, _) => throw new InvalidOperationException("listener bug");
+        coordinator.StepStarted += (_, e) => steps.Enqueue(e.NodeId);
+
+        IReadOnlyList<RunResult> results = await coordinator.RunAsync(Compile(Counting(nameof(AThrowingForwardedEventHandler_DoesNotSkipTheOtherSubscribers), 1)),
+            [new FakeDevice()], cancellationToken: Token);
+
+        Assert.Equal(SessionState.Completed, Assert.Single(results).State);
+        Assert.Equal(["start", "call", "in", "meet", "inc", "ok", "end"], steps);
     }
 
     [Fact]
@@ -218,6 +279,18 @@ public class RunCoordinatorTests
         for (int i = 0; i < 1000 && session.Result is null; i++)
             await Task.Delay(10, Token);
         return session.Result ?? throw new TimeoutException();
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        int current = Volatile.Read(ref target);
+        while (value > current)
+        {
+            int seen = Interlocked.CompareExchange(ref target, value, current);
+            if (seen == current)
+                return;
+            current = seen;
+        }
     }
 
     private sealed class ManualTime : TimeProvider
