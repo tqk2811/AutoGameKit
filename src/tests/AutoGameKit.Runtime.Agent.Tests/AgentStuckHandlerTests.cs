@@ -155,6 +155,33 @@ public sealed class AgentStuckHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task NewAdvice_SavesItsScreenUnderTheRunningProjectFolder_OverTheOption()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "agk-adapter-" + Guid.NewGuid().ToString("N"));
+        string running = Path.Combine(root, "running");
+        string fallback = Path.Combine(root, "fallback");
+        try
+        {
+            AgentStuckHandler handler = new(new FakeEmbedder(), _store, _advisor, new StuckResolverOptions { ProjectDirectory = fallback });
+
+            StuckResolution first = await handler.HandleAsync(CreateContext() with { ProjectDirectory = running }, Token);
+            InMemorySituationStore otherStore = new();
+            AgentStuckHandler second = new(new FakeEmbedder(), otherStore, _advisor, new StuckResolverOptions { ProjectDirectory = fallback });
+            StuckResolution next = await second.HandleAsync(CreateContext(), Token);
+
+            Assert.True(AgentStuckHandler.TryGetSituationId(first, out Guid firstId));
+            Assert.True(AgentStuckHandler.TryGetSituationId(next, out Guid nextId));
+            Assert.True(File.Exists(Path.Combine(running, "situations", firstId.ToString("N") + ".png")));
+            Assert.True(File.Exists(Path.Combine(fallback, "situations", nextId.ToString("N") + ".png")));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public async Task StoredPattern_IsReplayedWithoutTakingQuota()
     {
         await SaveApprovedAsync(new AgentAction { Kind = AgentActionKind.Back });

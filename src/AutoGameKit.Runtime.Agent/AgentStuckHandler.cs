@@ -45,6 +45,7 @@ public sealed class AgentStuckHandler : IStuckHandler
     private readonly TimeProvider _timeProvider;
 
     /// <param name="advisor">Null = situation store only (no AI tier).</param>
+    /// <param name="options">Its <see cref="StuckResolverOptions.ProjectDirectory"/> is used only when <see cref="StuckContext.ProjectDirectory"/> is null.</param>
     public AgentStuckHandler(
         IImageEmbedder embedder,
         ISituationStore store,
@@ -88,7 +89,9 @@ public sealed class AgentStuckHandler : IStuckHandler
 
         RuntimeBudgetQuota quota = new(context.AiBudget);
         IVisionAdvisor? advisor = _advisor is null ? null : new QuotaTrackingAdvisor(_advisor, quota);
-        StuckResolver resolver = new(_embedder, _store, quota, advisor, _options, _loggerFactory.CreateLogger<StuckResolver>(), _timeProvider, _sanitizer);
+        // Situation screenshots go to the folder of the project that is running; the option is the fallback.
+        StuckResolverOptions options = context.ProjectDirectory is string directory ? _options with { ProjectDirectory = directory } : _options;
+        StuckResolver resolver = new(_embedder, _store, quota, advisor, options, _loggerFactory.CreateLogger<StuckResolver>(), _timeProvider, _sanitizer);
         StuckResolverResult result;
         try
         {

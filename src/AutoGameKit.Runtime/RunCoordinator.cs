@@ -72,9 +72,10 @@ public sealed class RunCoordinator
     /// <summary>
     /// Validates <paramref name="snapshot"/> with <paramref name="registry"/>, refuses it when it has blocking
     /// issues (<see cref="RunRejectedException"/>), compiles it and runs it on every device.
+    /// <paramref name="projectDirectory"/> is the project folder on disk (<see cref="CompiledProject.ProjectDirectory"/>), null when unknown.
     /// </summary>
     public Task<IReadOnlyList<RunResult>> RunAsync(ProjectSnapshot snapshot, CommandRegistry registry, IEnumerable<IDevice> devices,
-        int? maxParallel = null, CancellationToken cancellationToken = default)
+        int? maxParallel = null, CancellationToken cancellationToken = default, string? projectDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(registry);
@@ -82,7 +83,7 @@ public sealed class RunCoordinator
         snapshot = snapshot with { Report = new Graph.Validation.GraphValidator(registry).Validate(snapshot.Project) };
         if (snapshot.Report.HasBlocking)
             throw new RunRejectedException(snapshot.Report);
-        return RunAsync(CompiledProject.Compile(snapshot, registry), devices, maxParallel, cancellationToken);
+        return RunAsync(CompiledProject.Compile(snapshot, registry, projectDirectory), devices, maxParallel, cancellationToken);
     }
 
     /// <summary>

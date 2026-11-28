@@ -17,6 +17,9 @@ public sealed record StuckContext
 
     public required string ProjectName { get; init; }
 
+    /// <summary>Folder of the running project on disk (<see cref="Graph.Compilation.CompiledProject.ProjectDirectory"/>); null when unknown.</summary>
+    public string? ProjectDirectory { get; init; }
+
     /// <summary>Revision of the compiled project snapshot.</summary>
     public required long Revision { get; init; }
 

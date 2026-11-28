@@ -605,6 +605,7 @@ public sealed class RunSession
             SessionId = Id,
             DeviceKey = DeviceKey,
             ProjectName = Project.Project.Name,
+            ProjectDirectory = Project.ProjectDirectory,
             Revision = Project.Revision,
             Reason = reason,
             Message = message,

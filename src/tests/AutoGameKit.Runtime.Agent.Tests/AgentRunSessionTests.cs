@@ -9,6 +9,11 @@ using static AutoGameKit.Runtime.Tests.Fakes.Projects;
 
 namespace AutoGameKit.Runtime.Agent.Tests;
 
+internal sealed class LambdaStuckHandler(Func<StuckContext, StuckResolution> decide) : Interfaces.IStuckHandler
+{
+    public Task<StuckResolution> HandleAsync(StuckContext context, CancellationToken cancellationToken) => Task.FromResult(decide(context));
+}
+
 /// <summary>The adapter driven by a real <see cref="RunSession"/>.</summary>
 public sealed class AgentRunSessionTests
 {
@@ -37,5 +42,18 @@ public sealed class AgentRunSessionTests
         Assert.Equal("wait", request.Context.NodeId);
         // The project graph has "start", "call" and "end": none of them is a jump target inside Main.
         Assert.Equal(["in", "wait"], request.AvailableNodes.Order().ToArray());
+    }
+
+    [Fact]
+    public async Task StuckContext_CarriesTheProjectDirectoryOfTheRun()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "agk-project-" + Guid.NewGuid().ToString("N"));
+        List<StuckContext> contexts = [];
+        RunSession session = new(Compile(StuckInMain()).WithProjectDirectory(directory), new FakeDevice(), Catalog.Executors,
+            new RuntimeServices { StuckHandler = new LambdaStuckHandler(x => { contexts.Add(x); return StuckResolution.Unresolved(); }) });
+
+        await session.RunAsync(Token);
+
+        Assert.Equal(directory, Assert.Single(contexts).ProjectDirectory);
     }
 }
