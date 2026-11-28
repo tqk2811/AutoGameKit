@@ -80,15 +80,25 @@ public class GraphDocumentTests
         string after = Dump(document);
         Assert.NotEqual(before, after);
 
+        AssertReportIsFresh(document);
+
         Assert.True(document.Undo(Alice).Applied);
         Assert.Equal(before, Dump(document));
+        AssertReportIsFresh(document);
 
         Assert.True(document.Redo(Alice).Applied);
         Assert.Equal(after, Dump(document));
+        AssertReportIsFresh(document);
 
         Assert.True(document.Undo(Alice).Applied);
         Assert.Equal(before, Dump(document));
     }
+
+    // The report reused from the previous state must equal a validation from scratch.
+    private static void AssertReportIsFresh(GraphDocument document)
+        => Assert.Equal(
+            new GraphValidator(document.Registry).Validate(document.Current.Project).Issues,
+            document.Current.Report.Issues);
 
     [Theory]
     [MemberData(nameof(EditNames))]

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using AutoGameKit.Graph.Validation.Enums;
 
 namespace AutoGameKit.Graph.Validation.Models;
@@ -7,12 +8,33 @@ public sealed class ValidationReport
 {
     public ValidationReport(IReadOnlyList<GraphIssue> issues)
     {
+        Issues = issues ?? throw new ArgumentNullException(nameof(issues));
+        Interfaces = [];
+        ModuleScopes = ImmutableDictionary<string, ScopeValidation>.Empty;
+    }
+
+    internal ValidationReport(IReadOnlyList<GraphIssue> issues, GraphValidator validator, ImmutableArray<ModuleInterface> interfaces,
+        ScopeValidation projectScope, ImmutableDictionary<string, ScopeValidation> moduleScopes)
+    {
         Issues = issues;
+        Validator = validator;
+        Interfaces = interfaces;
+        ProjectScope = projectScope;
+        ModuleScopes = moduleScopes;
     }
 
     public static ValidationReport Empty { get; } = new([]);
 
     public IReadOnlyList<GraphIssue> Issues { get; }
+
+    // Inputs and results per scope, for GraphValidator to reuse; see its remarks.
+    internal GraphValidator? Validator { get; }
+
+    internal ImmutableArray<ModuleInterface> Interfaces { get; }
+
+    internal ScopeValidation? ProjectScope { get; }
+
+    internal ImmutableDictionary<string, ScopeValidation> ModuleScopes { get; }
 
     public IEnumerable<GraphIssue> Errors => Issues.Where(x => x.Severity == IssueSeverity.Error);
 

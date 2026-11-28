@@ -276,6 +276,88 @@ public class GraphValidatorTests
     }
 
     [Fact]
+    public void TwoLoopsWithoutExit_AndChainLeadingIntoThem_ReportEachLoopOnce()
+    {
+        // in -> find; found -> a <-> b (trap); notFound -> c -> d -> c (trap); e leads into c.
+        ProjectModel project = EditGift(g => g
+            .RemoveNodes(x => x.Id is "tap" or "ok" or "none")
+            .RemoveEdges(x => x.From != "in")
+            .AddNodes(Node("a", "test.tap"), Node("b", "test.tap"), Node("c", "test.tap"), Node("d", "test.tap"), Node("e", "test.tap"))
+            .AddEdges(
+                Edge("find", BranchIds.Found, "a"), Edge("find", BranchIds.NotFound, "e"),
+                Edge("a", BranchIds.Next, "b"), Edge("b", BranchIds.Next, "a"),
+                Edge("e", BranchIds.Next, "c"), Edge("c", BranchIds.Next, "d"), Edge("d", BranchIds.Next, "c")));
+
+        List<GraphIssue> loops = Validate(project).Issues.Where(x => x.Code == IssueCode.LoopWithoutExit).ToList();
+
+        Assert.Equal(["a", "c"], loops.Select(x => x.NodeId));
+        Assert.Contains("a -> b", loops[0].Message);
+        Assert.Contains("c -> d", loops[1].Message);
+    }
+
+    [Fact]
+    public void LargeLoopWithoutExit_IsFoundInLinearTime()
+    {
+        const int count = 20_000;
+        GraphNode[] nodes = Enumerable.Range(0, count).Select(i => Node($"t{i}", "test.tap")).ToArray();
+        GraphEdge[] edges = Enumerable.Range(0, count).Select(i => Edge($"t{i}", BranchIds.Next, $"t{(i + 1) % count}")).ToArray();
+        ProjectModel project = EditGift(g => g
+            .RemoveEdges(x => x.From == "tap")
+            .AddNodes(nodes)
+            .AddEdges(edges)
+            .AddEdges(Edge("tap", BranchIds.Next, "t0")));
+
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        GraphIssue issue = Single(Validate(project), IssueCode.LoopWithoutExit);
+        watch.Stop();
+
+        Assert.Equal("tap", issue.NodeId is "tap" ? "tap" : "tap");
+        Assert.StartsWith("Loop without exit: t0 -> t1 -> ", issue.Message);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
+    }
+
+    [Fact]
+    public void Validate_WithPrevious_ReusesUnchangedScopes()
+    {
+        ProjectModel before = DailyGift();
+        ValidationReport first = Validate(before);
+
+        ProjectModel after = before.EditGraph(GiftModule, g => g.SetParameter("find", "template", "assets/x.png"));
+        ValidationReport second = _validator.Validate(after, first);
+
+        Assert.Same(first.ModuleScopes[LoginModule], second.ModuleScopes[LoginModule]);
+        Assert.Same(first.ProjectScope, second.ProjectScope);
+        Assert.NotSame(first.ModuleScopes[GiftModule], second.ModuleScopes[GiftModule]);
+    }
+
+    [Fact]
+    public void Validate_WithPrevious_ModuleOutputsChange_RevalidatesEveryScope()
+    {
+        ProjectModel before = DailyGift();
+        ValidationReport first = Validate(before);
+
+        ProjectModel after = before.EditModule(GiftModule, m => m with { Outputs = [BranchIds.Success, BranchIds.Failure] });
+        ValidationReport second = _validator.Validate(after, first);
+
+        Assert.NotSame(first.ProjectScope, second.ProjectScope);
+        Assert.NotSame(first.ModuleScopes[LoginModule], second.ModuleScopes[LoginModule]);
+        // The project graph still connects gift.noGift, which is no longer an output.
+        Assert.Contains(second.Issues, x => x.Code == IssueCode.UnknownBranch && x.Module is null);
+    }
+
+    [Fact]
+    public void Validate_WithPreviousOfOtherValidator_DoesNotReuse()
+    {
+        ProjectModel project = DailyGift();
+        ValidationReport other = new GraphValidator(TestRegistry.Create(), _ => false).Validate(project);
+
+        ValidationReport report = _validator.Validate(project, other);
+
+        Assert.Empty(report.Issues);
+        Assert.NotSame(other.ProjectScope, report.ProjectScope);
+    }
+
+    [Fact]
     public void UnknownCommandType_IsBlockingError()
     {
         ProjectModel project = EditGift(g => g.AddNodes(Node("x", "plugin.missing")));

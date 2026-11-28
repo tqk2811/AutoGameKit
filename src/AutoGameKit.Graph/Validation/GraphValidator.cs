@@ -16,7 +16,15 @@ namespace AutoGameKit.Graph.Validation;
 /// <summary>
 /// Checks a whole project: the project graph and every module graph. The Editor, MCP and
 /// <c>GraphDocument</c> all use this one validator, so every change is checked the same way.
-/// Stateless apart from its collaborators: safe to call from many threads on different models.
+/// Stateless apart from its collaborators: safe to call from many threads.
+/// <para>
+/// Validation is split in scopes: the project graph (with the project variables) and each module.
+/// Given the report of an earlier state, a scope is checked again only when its inputs changed,
+/// compared by reference thanks to the immutable model: the module itself (or the project graph),
+/// the project variables, and the names and outputs of all modules. Template existence is not an
+/// input: call validation without a previous report (<c>GraphDocument.Revalidate</c>) after files
+/// change.
+/// </para>
 /// </summary>
 public sealed class GraphValidator
 {
@@ -41,20 +49,48 @@ public sealed class GraphValidator
     public ValidationReport Validate(ProjectModel project, ValidationReport? previous = null)
     {
         ArgumentNullException.ThrowIfNull(project);
-        List<GraphIssue> issues = [];
+        ImmutableArray<ModuleInterface> interfaces = [.. project.Modules.Values.Select(x => new ModuleInterface(x.Name, x.Outputs))];
+        // Every scope depends on the module names and outputs (module calls, their branches).
+        bool reusable = previous is not null
+            && ReferenceEquals(previous.Validator, this)
+            && previous.Interfaces.SequenceEqual(interfaces);
 
-        CheckVariables(issues, null, project.Variables);
-        new Pass(this, project, null, issues).Run();
+        ScopeValidation projectScope = reusable && previous!.ProjectScope is { } oldProject
+            && ReferenceEquals(oldProject.Subject, project.Graph) && oldProject.ProjectVariables == project.Variables
+                ? oldProject
+                : ValidateProjectScope(project);
 
+        ImmutableDictionary<string, ScopeValidation>.Builder modules = ImmutableDictionary.CreateBuilder<string, ScopeValidation>(StringComparer.OrdinalIgnoreCase);
+        List<GraphIssue> issues = [.. projectScope.Issues];
         foreach (ModuleModel module in project.Modules.Values)
         {
-            if (!ModuleNames.IsValid(module.Name))
-                issues.Add(GraphIssue.Create(IssueCode.InvalidModuleName, $"'{module.Name}' cannot be used as a file name.", module.Name));
-            CheckOutputs(issues, module);
-            CheckVariables(issues, module.Name, module.Variables);
-            new Pass(this, project, module, issues).Run();
+            ScopeValidation scope = reusable && previous!.ModuleScopes.TryGetValue(module.Name, out ScopeValidation? old)
+                && ReferenceEquals(old.Subject, module) && old.ProjectVariables == project.Variables
+                    ? old
+                    : ValidateModuleScope(project, module);
+            modules[module.Name] = scope;
+            issues.AddRange(scope.Issues);
         }
-        return new ValidationReport(issues);
+        return new ValidationReport(issues, this, interfaces, projectScope, modules.ToImmutable());
+    }
+
+    private ScopeValidation ValidateProjectScope(ProjectModel project)
+    {
+        List<GraphIssue> issues = [];
+        CheckVariables(issues, null, project.Variables);
+        new Pass(this, project, null, issues).Run();
+        return new ScopeValidation(project.Graph, project.Variables, issues);
+    }
+
+    private ScopeValidation ValidateModuleScope(ProjectModel project, ModuleModel module)
+    {
+        List<GraphIssue> issues = [];
+        if (!ModuleNames.IsValid(module.Name))
+            issues.Add(GraphIssue.Create(IssueCode.InvalidModuleName, $"'{module.Name}' cannot be used as a file name.", module.Name));
+        CheckOutputs(issues, module);
+        CheckVariables(issues, module.Name, module.Variables);
+        new Pass(this, project, module, issues).Run();
+        return new ScopeValidation(module, project.Variables, issues);
     }
 
     private static void CheckOutputs(List<GraphIssue> issues, ModuleModel module)
@@ -264,8 +300,9 @@ public sealed class GraphValidator
 
         /// <summary>
         /// A node can exit when it ends the graph, leaves through an unconnected branch (stuck or
-        /// warning, reported elsewhere), has unknown branches, or leads to such a node. A cycle of
-        /// nodes that cannot exit is reported once per strongly connected component.
+        /// warning, reported elsewhere), has unknown branches, or leads to such a node. Among the
+        /// nodes that cannot exit, every strongly connected component that is a cycle (found in one
+        /// Tarjan pass) is reported once, at its first node in graph order.
         /// </summary>
         private void CheckLoops()
         {
@@ -309,24 +346,86 @@ public sealed class GraphValidator
                 }
             }
 
-            HashSet<string> reported = new(StringComparer.Ordinal);
-            foreach (GraphNode node in _graph.Nodes)
+            // Successors of a node that cannot exit cannot exit either, so the components found
+            // here are the loops without exit; a node leading into one is a component of its own.
+            List<string> trapped = _graph.Nodes.Select(x => x.Id).Where(x => _nodes.ContainsKey(x) && !canExit.Contains(x)).Distinct(StringComparer.Ordinal).ToList();
+            if (trapped.Count == 0)
+                return;
+            Dictionary<string, int> order = new(StringComparer.Ordinal);
+            for (int i = 0; i < _graph.Nodes.Length; i++)
+                order.TryAdd(_graph.Nodes[i].Id, i);
+
+            List<(int First, List<string> Members)> loops = [];
+            foreach (List<string> component in StronglyConnectedComponents(trapped, successors))
             {
-                string id = node.Id;
-                if (!_nodes.ContainsKey(id) || canExit.Contains(id) || reported.Contains(id))
-                    continue;
-                // Nodes reachable in one step or more: the node is in a loop when it reaches itself.
-                HashSet<string> forward = Reach(successors[id], successors);
-                if (!forward.Contains(id))
+                if (component.Count == 1 && !successors[component[0]].Contains(component[0], StringComparer.Ordinal))
                     continue; // Leads into a loop but is not part of one; the loop itself is reported.
-                List<string> component = _graph.Nodes
-                    .Select(x => x.Id)
-                    .Where(x => forward.Contains(x) && Reach([x], successors).Contains(id))
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-                reported.UnionWith(component);
-                Add(IssueCode.LoopWithoutExit, $"Loop without exit: {string.Join(" -> ", component)}.", id);
+                component.Sort((a, b) => order[a].CompareTo(order[b]));
+                loops.Add((order[component[0]], component));
             }
+            foreach ((_, List<string> members) in loops.OrderBy(x => x.First))
+                Add(IssueCode.LoopWithoutExit, $"Loop without exit: {string.Join(" -> ", members)}.", members[0]);
+        }
+
+        /// <summary>Tarjan's algorithm, iterative so a long chain of nodes cannot overflow the stack.</summary>
+        private static List<List<string>> StronglyConnectedComponents(List<string> nodes, Dictionary<string, List<string>> successors)
+        {
+            Dictionary<string, int> index = new(StringComparer.Ordinal);
+            Dictionary<string, int> low = new(StringComparer.Ordinal);
+            HashSet<string> onStack = new(StringComparer.Ordinal);
+            Stack<string> stack = new();
+            List<List<string>> components = [];
+            int next = 0;
+
+            foreach (string root in nodes)
+            {
+                if (index.ContainsKey(root))
+                    continue;
+                // Each frame is a node and the position of the next successor to visit.
+                Stack<(string Node, int Child)> frames = new();
+                frames.Push((root, 0));
+                index[root] = low[root] = next++;
+                stack.Push(root);
+                onStack.Add(root);
+                while (frames.TryPop(out (string Node, int Child) frame))
+                {
+                    List<string> children = successors[frame.Node];
+                    if (frame.Child < children.Count)
+                    {
+                        frames.Push((frame.Node, frame.Child + 1));
+                        string child = children[frame.Child];
+                        if (!index.ContainsKey(child))
+                        {
+                            index[child] = low[child] = next++;
+                            stack.Push(child);
+                            onStack.Add(child);
+                            frames.Push((child, 0));
+                        }
+                        else if (onStack.Contains(child))
+                        {
+                            low[frame.Node] = Math.Min(low[frame.Node], index[child]);
+                        }
+                        continue;
+                    }
+
+                    if (frames.TryPeek(out (string Node, int Child) parent))
+                        low[parent.Node] = Math.Min(low[parent.Node], low[frame.Node]);
+                    if (low[frame.Node] == index[frame.Node])
+                    {
+                        List<string> component = [];
+                        string member;
+                        do
+                        {
+                            member = stack.Pop();
+                            onStack.Remove(member);
+                            component.Add(member);
+                        }
+                        while (member != frame.Node);
+                        components.Add(component);
+                    }
+                }
+            }
+            return components;
         }
 
         private HashSet<string> Reach(IEnumerable<string> starts)
