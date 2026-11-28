@@ -112,6 +112,26 @@ public class ActionCommandTests
     }
 
     [Fact]
+    public async Task IsAppRunning_OnANonAndroidDevice_TakesFailure()
+    {
+        GraphModel main = Flow(
+            [
+                Node("in", "flow.entry"),
+                Node("check", "app.isRunning", ("package", "com.game")),
+                Node("yes", "flow.return", ("result", "success")),
+                Node("no", "flow.return", ("result", "success")),
+                Node("ko", "flow.return", ("result", "failure")),
+            ],
+            Edge("in", "next", "check"), Edge("check", "true", "yes"), Edge("check", "false", "no"), Edge("check", "failure", "ko"));
+        RunSession session = new(Compile(WithMain(main)), new FakeWindowDevice(), Catalog.Executors);
+
+        RunResult result = await session.RunAsync(Token);
+
+        Assert.Equal(SessionState.Completed, result.State);
+        Assert.Contains(session.History.Snapshot(), x => x.NodeId == "check" && x.Branch == "failure" && x.Error is null);
+    }
+
+    [Fact]
     public async Task Apps_OpenCheckClose()
     {
         FakeDevice device = new();

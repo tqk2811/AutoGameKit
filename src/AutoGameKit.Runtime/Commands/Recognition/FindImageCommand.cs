@@ -1,6 +1,7 @@
 using AutoGameKit.Graph.Commands;
 using AutoGameKit.Graph.Commands.Enums;
 using AutoGameKit.Graph.Commands.Models;
+using AutoGameKit.Graph.Validation.Models;
 using AutoGameKit.Vision;
 using AutoGameKit.Vision.Models;
 
@@ -21,6 +22,8 @@ public sealed class FindImageCommand : RecognitionCommand
     public override IReadOnlyList<ParameterDefinition> Parameters => _parameters;
 
     protected override IReadOnlyList<BranchDefinition> Branches => [FoundBranch, NotFoundBranch];
+
+    public override IEnumerable<GraphIssue> Validate(NodeValidationContext context) => ValidateTemplate(context);
 
     public override async Task<string> ExecuteAsync(CommandContext context)
     {

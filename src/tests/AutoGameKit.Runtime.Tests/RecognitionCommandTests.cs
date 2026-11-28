@@ -38,6 +38,39 @@ public class RecognitionCommandTests
     }
 
     [Fact]
+    public async Task FindImage_PassesScaleModeAndCoarseFactor()
+    {
+        FakeMatcher matcher = new();
+        RuntimeServices services = new() { Vision = new VisionServices { Matcher = matcher } };
+
+        await NodeRunner.RunAsync(
+            [Node("find", "recognition.findImage", ("template", "a.png"), ("scaleMode", "Stretch"), ("coarseFactor", 0.5))],
+            _foundOrNot, services: services);
+        await NodeRunner.RunAsync([Node("find", "recognition.findImage", ("template", "b.png"))], _foundOrNot, services: services);
+
+        TemplateImage[] requests = [.. matcher.Requests];
+        Assert.Equal(Vision.Enums.ScaleMode.Stretch, requests[0].ScaleMode);
+        Assert.Equal(0.5, requests[0].CoarseFactor);
+        Assert.Equal(Vision.Enums.ScaleMode.Uniform, requests[1].ScaleMode);
+        Assert.Null(requests[1].CoarseFactor);
+    }
+
+    [Theory]
+    [InlineData("scaleMode", "sideways")]
+    [InlineData("coarseFactor", 1.5)]
+    [InlineData("coarseFactor", 0)]
+    public void TemplateOptions_OutOfRange_AreReported(string parameter, object value)
+    {
+        ProjectModel project = WithMain(Flow(
+            [Node("in", "flow.entry"), Node("find", "recognition.waitImage", ("template", "a.png"), (parameter, value))],
+            Edge("in", "next", "find")));
+
+        Graph.Validation.Models.ValidationReport report = new Graph.Validation.GraphValidator(Catalog.Commands).Validate(project);
+
+        Assert.Contains(report.Issues, x => x.NodeId == "find" && x.Parameter == parameter);
+    }
+
+    [Fact]
     public async Task FindImage_NotFound_AndMissingMatcherFails()
     {
         RuntimeServices services = new() { Vision = new VisionServices { Matcher = new FakeMatcher() } };
