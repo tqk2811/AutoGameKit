@@ -172,13 +172,24 @@ public sealed partial class MainViewModel : ObservableObject
     public bool ConfirmClose()
     {
         IDisposable block = _session.BlockAgentEdits();
-        if (ConfirmDiscard())
+        bool confirmed;
+        try
         {
-            _closeBlock ??= block;
-            return true;
+            confirmed = ConfirmDiscard();
         }
-        block.Dispose();
-        return false;
+        catch
+        {
+            block.Dispose();
+            throw;
+        }
+        // Cancelled, or a block is already kept by an earlier answer: this one is not needed.
+        if (!confirmed || _closeBlock is not null)
+        {
+            block.Dispose();
+            return confirmed;
+        }
+        _closeBlock = block;
+        return true;
     }
 
     /// <summary>

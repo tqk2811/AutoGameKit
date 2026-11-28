@@ -97,7 +97,12 @@ public sealed class EditorSession : IDisposable
         return new AgentEditBlock(this);
     }
 
-    /// <summary>Runs an agent change on the open document, unless agent changes are blocked.</summary>
+    /// <summary>
+    /// Runs an agent change on the open document, unless agent changes are blocked. The change runs under the agent
+    /// gate, and <see cref="BlockAgentEdits"/> waits for that gate: <paramref name="edit"/> (and any handler of
+    /// <c>GraphDocument.Changed</c> it triggers) must NOT Invoke synchronously onto the UI thread, or it deadlocks
+    /// with a UI thread waiting in <see cref="BlockAgentEdits"/>. Marshal with <c>BeginInvoke</c>/post instead.
+    /// </summary>
     /// <exception cref="EditorBusyException">Agent changes are blocked.</exception>
     public T RunAgentEdit<T>(Func<GraphDocument, T> edit)
     {
@@ -124,6 +129,16 @@ public sealed class EditorSession : IDisposable
                 Nodes = [new GraphNode { Id = "start", Type = EntryCommand.Id, Position = new NodePosition(0, 0) }],
             },
         };
+
+    /// <summary>Number of <see cref="BlockAgentEdits"/> not released yet.</summary>
+    internal int AgentEditBlocks
+    {
+        get
+        {
+            lock (_agentGate)
+                return _agentBlocks;
+        }
+    }
 
     internal void ReleaseAgentEdits()
     {

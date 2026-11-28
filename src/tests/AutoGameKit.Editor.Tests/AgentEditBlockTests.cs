@@ -54,6 +54,32 @@ public sealed class AgentEditBlockTests
         Assert.True(fixture.Session.RunAgentEdit(Move).Applied);
     }
 
+    [Fact]
+    public void ConfirmClose_WhenTheQuestionThrows_ReleasesTheBlock()
+    {
+        using EditorFixture fixture = new();
+        MakeDirty(fixture);
+        fixture.Dialogs.WhileAsking = () => throw new InvalidOperationException("dialog failed");
+
+        Assert.Throws<InvalidOperationException>(() => fixture.Main.ConfirmClose());
+
+        Assert.False(fixture.Session.AgentEditsBlocked);
+        Assert.Equal(0, fixture.Session.AgentEditBlocks);
+    }
+
+    [Fact]
+    public void ConfirmClose_Twice_KeepsOnlyOneBlock()
+    {
+        using EditorFixture fixture = new();
+        MakeDirty(fixture);
+        fixture.Dialogs.YesNoCancel = false;
+
+        Assert.True(fixture.Main.ConfirmClose());
+        Assert.True(fixture.Main.ConfirmClose());
+
+        Assert.Equal(1, fixture.Session.AgentEditBlocks);
+    }
+
     private static Graph.Editing.Models.EditResult Move(Graph.Editing.GraphDocument document)
         => document.Execute(new MoveNodeEdit(null, "start", new NodePosition(9, 9)), Graph.Editing.Models.EditAuthor.Agent("test"));
 
