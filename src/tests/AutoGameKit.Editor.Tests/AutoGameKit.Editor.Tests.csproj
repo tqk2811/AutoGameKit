@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<!-- Same TFM as AutoGameKit.Editor; WPF for the view models (System.Windows.Point), no window is shown. -->
+		<TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+		<UseWPF>true</UseWPF>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\AutoGameKit.Editor\AutoGameKit.Editor.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Using Include="System.IO" />
+		<Using Include="System.Net.Http" />
+	</ItemGroup>
+
+</Project>
