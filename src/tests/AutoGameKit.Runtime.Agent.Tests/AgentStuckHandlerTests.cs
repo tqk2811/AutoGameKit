@@ -233,6 +233,21 @@ public sealed class AgentStuckHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task PatternOfAModuleDifferingOnlyInCase_IsAnotherModule_AndDropsItsJump()
+    {
+        // Module names are compared exactly, as the store does: "main" is not "Main".
+        await SaveApprovedInAsync("main",
+            new AgentAction { Kind = AgentActionKind.Back },
+            new AgentAction { Kind = AgentActionKind.JumpToNode, NodeId = "home" });
+        AgentStuckHandler handler = new(new FakeEmbedder(), _store, null, new StuckResolverOptions { MatchModule = false });
+
+        StuckResolution resolution = await handler.HandleAsync(CreateContext(), Token);
+
+        Assert.Equal(RuntimeKind.Retry, resolution.Kind);
+        Assert.Equal([ReplayAction.Back()], resolution.Actions);
+    }
+
+    [Fact]
     public async Task ValidJump_BecomesJumpTo_WithActionsBefore_AndDropsActionsAfter()
     {
         _advisor.Answer = (_, _) => Task.FromResult(FakeAdvisor.Resolved(

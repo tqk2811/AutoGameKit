@@ -130,7 +130,7 @@ public sealed class AgentStuckHandler : IStuckHandler, IStuckOutcomeObserver
             + (result.Explanation is null ? "" : " - " + result.Explanation);
         IReadOnlyList<AgentAction> actions = result.Actions;
         if (result.Kind == AgentKind.ReplayPattern && result.PatternContext is SituationContext saved
-            && !string.Equals(saved.ModuleId, context.Module, StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(saved.ModuleId, context.Module, StringComparison.Ordinal))
         {
             // Node ids belong to the graph the pattern was saved in: a jump would land on a same-named node of another graph.
             _logger.LogWarning("Pattern {Id} was saved in {PatternModule}, stuck is in {Module}: dropping its jumps.",
