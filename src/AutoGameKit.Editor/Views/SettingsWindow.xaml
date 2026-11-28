@@ -66,6 +66,9 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <CheckBox Grid.ColumnSpan="2" Content="Enabled" IsChecked="{Binding McpEnabled}" Margin="0,2" />
                 <TextBlock Grid.Row="1" Text="Address" VerticalAlignment="Center" />
@@ -78,6 +81,13 @@
                     <CheckBox Content="Remove stored key" IsChecked="{Binding RemoveMcpApiKey}"
                               Visibility="{Binding HasStoredMcpApiKey, Converter={StaticResource BoolToVisibility}}" />
                 </StackPanel>
+                <CheckBox Grid.Row="4" Grid.ColumnSpan="2" Margin="0,2" Content="Allow MCP test runs on the device selected in the Editor"
+                          IsChecked="{Binding McpRunEnabled}" />
+                <TextBlock Grid.Row="5" Text="Also allowed devices" VerticalAlignment="Center" />
+                <TextBox Grid.Row="5" Grid.Column="1" Margin="0,2" Text="{Binding McpRunAllowedDevices}"
+                         ToolTip="Device keys (see Refresh devices) MCP may run on even when not selected, separated by ';'" />
+                <CheckBox Grid.Row="6" Grid.ColumnSpan="2" Margin="0,2" Content="Offer test runs when listening outside localhost"
+                          IsChecked="{Binding McpRunOutsideLocalhost}" />
             </Grid>
         </GroupBox>
         <TextBlock Text="{Binding Error}" Foreground="Firebrick" TextWrapping="Wrap" Margin="0,8,0,0" />

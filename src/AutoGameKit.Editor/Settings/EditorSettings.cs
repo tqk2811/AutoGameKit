@@ -39,5 +39,14 @@ public sealed record EditorSettings
     /// <summary>MCP API key, DPAPI-protected (base64); required when <see cref="McpAddress"/> is not loopback.</summary>
     public string? McpApiKeyProtected { get; init; }
 
+    /// <summary>MCP may start test runs on the device selected in the Editor (and on <see cref="McpRunAllowedDevices"/>).</summary>
+    public bool McpRunEnabled { get; init; } = true;
+
+    /// <summary>Extra device keys MCP may run on even when not selected, separated by ';' or new lines; null = none.</summary>
+    public string? McpRunAllowedDevices { get; init; }
+
+    /// <summary>Offer the run tools when the MCP server listens outside localhost (off by default).</summary>
+    public bool McpRunOutsideLocalhost { get; init; }
+
     public string? LastProjectDirectory { get; init; }
 }

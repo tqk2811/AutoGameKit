@@ -9,13 +9,13 @@ namespace AutoGameKit.Editor.Mcp;
 
 /// <summary>MCP tools for test runs (Plan 8.2 "Chạy thử"): same <see cref="RunController"/> as the Run button of the Editor.</summary>
 [McpServerToolType]
-public sealed class RunTools(RunController runs)
+public sealed class RunTools(RunController runs, McpRunPolicy policy)
 {
-    [McpServerTool(Name = "list_devices", ReadOnly = true), Description("Android devices (adb) and Windows windows that can run the project. Use the key with start_run.")]
+    [McpServerTool(Name = "list_devices", ReadOnly = true), Description("Android devices (adb) and Windows windows. start_run only accepts an allowed one (the device selected in the Editor, or one the user allowed in the settings).")]
     public async Task<string> ListDevices(CancellationToken cancellationToken)
     {
         IReadOnlyList<DeviceInfo> devices = await runs.ListDevicesAsync(cancellationToken);
-        return GraphTools.Serialize(devices.Select(x => new { x.Key, x.Name, platform = x.Platform.ToString() }));
+        return GraphTools.Serialize(devices.Select(x => new { x.Key, x.Name, platform = x.Platform.ToString(), allowed = policy.IsAllowed(x.Key) }));
     }
 
     [McpServerTool(Name = "start_run"), Description("Runs the project (or one module) on a device from the current graph. Returns at once; follow it with get_run_status / get_run_log.")]
@@ -24,6 +24,8 @@ public sealed class RunTools(RunController runs)
         [Description("Module to run alone; empty = the whole project.")] string? module = null,
         CancellationToken cancellationToken = default)
     {
+        if (policy.Deny(deviceKey) is { } denied)
+            throw new McpException(denied);
         IReadOnlyList<DeviceInfo> devices = await runs.ListDevicesAsync(cancellationToken);
         DeviceInfo device = devices.FirstOrDefault(x => x.Key == deviceKey)
             ?? throw new McpException($"Device '{deviceKey}' not found (see list_devices).");

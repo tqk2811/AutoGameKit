@@ -39,7 +39,7 @@ public partial class App : Application
             new WindowDeviceProvider(),
         ];
         _runs = new RunController(_session, () => _settings, providers);
-        _mcp = new McpServerHost(_session, _runs);
+        _mcp = new McpServerHost(_session, _runs, () => _settings);
 
         MainWindow window = new();
         _main = new MainViewModel(_session, _runs, new WpfUiDispatcher(Dispatcher), new WpfDialogService(window),
@@ -91,7 +91,8 @@ public partial class App : Application
         _settings = settings;
         _settingsStore.Save(settings);
         if (old.McpEnabled != settings.McpEnabled || old.McpAddress != settings.McpAddress
-            || old.McpPort != settings.McpPort || old.McpApiKeyProtected != settings.McpApiKeyProtected)
+            || old.McpPort != settings.McpPort || old.McpApiKeyProtected != settings.McpApiKeyProtected
+            || old.McpRunOutsideLocalhost != settings.McpRunOutsideLocalhost)
         {
             await RestartMcpAsync();
         }

@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using AutoGameKit.Editor.Services;
+using AutoGameKit.Editor.Settings;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -22,6 +23,8 @@ namespace AutoGameKit.Editor.Mcp;
 /// <item>On loopback, requests whose <c>Host</c> is not a loopback name, or whose <c>Origin</c> (when sent) is not a
 /// loopback origin, get 403: a web page cannot reach the server through DNS rebinding. ModelContextProtocol.AspNetCore
 /// 2.4.0 does not check either header itself. A missing <c>Origin</c> is allowed (CLI clients do not send it).</item>
+/// <item>Run tools (<see cref="RunTools"/>) only run on devices allowed by <see cref="McpRunPolicy"/>, and are not
+/// offered outside localhost unless <see cref="EditorSettings.McpRunOutsideLocalhost"/> is on.</item>
 /// <item>Owns the web host it starts; does not own the session or the run controller.</item>
 /// </list>
 /// </summary>
@@ -31,14 +34,18 @@ public sealed class McpServerHost : IAsyncDisposable
 
     private readonly EditorSession _session;
     private readonly RunController? _runs;
+    private readonly Func<EditorSettings> _settings;
     private readonly ILoggerFactory? _loggerFactory;
     private WebApplication? _app;
 
     /// <param name="runs">Null = no run tools (tests).</param>
-    public McpServerHost(EditorSession session, RunController? runs, ILoggerFactory? loggerFactory = null)
+    /// <param name="settings">Current settings (MCP run permissions); null = defaults.</param>
+    public McpServerHost(EditorSession session, RunController? runs, Func<EditorSettings>? settings = null,
+        ILoggerFactory? loggerFactory = null)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _runs = runs;
+        _settings = settings ?? (() => new EditorSettings());
         _loggerFactory = loggerFactory;
     }
 
@@ -77,9 +84,11 @@ public sealed class McpServerHost : IAsyncDisposable
             .AddMcpServer(options => options.ServerInfo = new Implementation { Name = "AutoGameKit.Editor", Version = "1.0" })
             .WithHttpTransport(options => options.Stateless = true)
             .WithTools<GraphTools>();
-        if (_runs is not null)
+        // Run tools drive a real device: outside localhost only when the user turned that on explicitly.
+        if (_runs is not null && (loopback || _settings().McpRunOutsideLocalhost))
         {
             builder.Services.AddSingleton(_runs);
+            builder.Services.AddSingleton(new McpRunPolicy(_settings, _runs));
             mcp.WithTools<RunTools>();
         }
 

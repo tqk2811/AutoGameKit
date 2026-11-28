@@ -264,6 +264,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     partial void OnPaletteFilterChanged(string value) => RefreshPalette();
 
+    partial void OnSelectedDeviceChanged(DeviceInfo? value)
+    {
+        if (_runs is not null)
+            _runs.SelectedDeviceKey = value?.Key;
+    }
+
     /// <summary>Adds a node of <paramref name="item"/> at <paramref name="location"/> (palette drop or double-click).</summary>
     public void AddNode(CommandItemViewModel? item, Point location)
     {

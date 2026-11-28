@@ -40,6 +40,7 @@ public sealed class RunController : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private RunCoordinator? _coordinator;
     private Task? _run;
+    private string? _selectedDeviceKey;
 
     /// <param name="providers">Device providers (Android, Windows); the manager built on them is owned.</param>
     public RunController(EditorSession session, Func<EditorSettings> settings, IEnumerable<IDeviceProvider> providers,
@@ -78,6 +79,13 @@ public sealed class RunController : IAsyncDisposable
             lock (_log)
                 return _log.ToList();
         }
+    }
+
+    /// <summary>Key of the device selected in the Editor (any thread); MCP may run on it (see <c>McpRunPolicy</c>).</summary>
+    public string? SelectedDeviceKey
+    {
+        get => Volatile.Read(ref _selectedDeviceKey);
+        set => Volatile.Write(ref _selectedDeviceKey, value);
     }
 
     /// <summary>Session of the current or last run (history, variables).</summary>

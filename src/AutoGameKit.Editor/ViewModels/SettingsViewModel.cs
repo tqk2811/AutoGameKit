@@ -54,6 +54,15 @@ public sealed partial class SettingsViewModel : ObservableObject
     private bool _removeMcpApiKey;
 
     [ObservableProperty]
+    private bool _mcpRunEnabled;
+
+    [ObservableProperty]
+    private string _mcpRunAllowedDevices;
+
+    [ObservableProperty]
+    private bool _mcpRunOutsideLocalhost;
+
+    [ObservableProperty]
     private string? _error;
 
     public SettingsViewModel(EditorSettings settings)
@@ -68,6 +77,9 @@ public sealed partial class SettingsViewModel : ObservableObject
         _mcpEnabled = settings.McpEnabled;
         _mcpAddress = settings.McpAddress;
         _mcpPort = settings.McpPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _mcpRunEnabled = settings.McpRunEnabled;
+        _mcpRunAllowedDevices = settings.McpRunAllowedDevices ?? "";
+        _mcpRunOutsideLocalhost = settings.McpRunOutsideLocalhost;
     }
 
     public static IReadOnlyList<AiMode> AiModes { get; } = Enum.GetValues<AiMode>();
@@ -121,6 +133,9 @@ public sealed partial class SettingsViewModel : ObservableObject
             McpAddress = McpAddress.Trim(),
             McpPort = port,
             McpApiKeyProtected = mcpKey,
+            McpRunEnabled = McpRunEnabled,
+            McpRunAllowedDevices = McpRunPolicy.ParseAllowed(McpRunAllowedDevices) is { Count: > 0 } allowed ? string.Join(";", allowed) : null,
+            McpRunOutsideLocalhost = McpRunOutsideLocalhost,
         };
     }
 
