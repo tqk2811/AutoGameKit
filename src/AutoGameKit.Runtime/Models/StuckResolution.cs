@@ -20,7 +20,8 @@ public sealed record StuckResolution
     /// <para>
     /// Switching REPLACES the stuck module (tail call): its frame is dropped and the target module runs in its place,
     /// called by the same node that called the stuck module, so the target's result comes back on that caller's
-    /// branches. Not allowed in the project graph (no module to replace): the stuck is then unresolved.
+    /// branches. In the project graph there is no module to replace: the target is then called from the stuck node,
+    /// so its result comes back on that node's branches.
     /// </para>
     /// </summary>
     public string? Module { get; init; }

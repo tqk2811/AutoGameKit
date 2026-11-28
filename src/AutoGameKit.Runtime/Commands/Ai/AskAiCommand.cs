@@ -69,7 +69,7 @@ public sealed class AskAiCommand : RuntimeCommand
         string text = context.GetText(QuestionParameter) ?? "";
         // Capture before taking quota: a failing capture must not cost a call.
         using Frame frame = (await context.GetFrameAsync()).Clone();
-        if (!context.AiBudget.TryConsume())
+        if (!context.AiBudget.TryAcquire(out AiCallTicket ticket))
         {
             context.Logger.LogWarning("Hourly AI quota of {Device} is used up; '{Node}' takes failure.", context.Session.DeviceKey, context.Node.Id);
             return BranchIds.Failure;
@@ -91,7 +91,7 @@ public sealed class AskAiCommand : RuntimeCommand
         }
         catch
         {
-            context.AiBudget.Refund();
+            context.AiBudget.Refund(ticket);
             throw;
         }
         context.SetOutput(VariableParameter, advice.Answer);

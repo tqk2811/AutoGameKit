@@ -263,14 +263,14 @@ public class RunCoordinatorTests
         AiCallLimiter limiter = new(callsPerHour: 2, time);
         Interfaces.IAiCallBudget a = limiter.GetBudget("a");
 
-        Assert.True(a.TryConsume());
+        Assert.True(a.TryAcquire(out _));
         time.Advance(TimeSpan.FromMinutes(30));
-        Assert.True(a.TryConsume());
-        Assert.False(a.TryConsume());
-        Assert.True(limiter.GetBudget("b").TryConsume());
+        Assert.True(a.TryAcquire(out _));
+        Assert.False(a.TryAcquire(out _));
+        Assert.True(limiter.GetBudget("b").TryAcquire(out _));
         time.Advance(TimeSpan.FromMinutes(31));
         Assert.Equal(1, a.Remaining);
-        Assert.True(a.TryConsume());
+        Assert.True(a.TryAcquire(out _));
         Assert.Same(a, limiter.GetBudget("a"));
     }
 

@@ -49,6 +49,6 @@ public sealed record StuckContext
     /// <summary>How many times this node got stuck in a row before this call (0 = first time).</summary>
     public int Attempt { get; init; }
 
-    /// <summary>Hourly AI quota of this device: call <see cref="IAiCallBudget.TryConsume"/> before calling a model.</summary>
+    /// <summary>Hourly AI quota of this device: call <see cref="IAiCallBudget.TryAcquire"/> before calling a model.</summary>
     public required IAiCallBudget AiBudget { get; init; }
 }

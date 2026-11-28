@@ -539,15 +539,24 @@ public sealed class RunSession
     }
 
     // Never throws but for the session's own cancellation: a failing, hanging or late handler is unresolved.
+    // The handler gets its own clone of the frame; that clone and the timeout token sources are disposed only when
+    // the handler's task really ends, so a handler abandoned by the timeout never touches a disposed object.
     private async Task<StuckResolution> CallStuckHandlerAsync(StuckContext context, CancellationToken token)
     {
         TimeSpan? limit = Options.StuckHandlerTimeout;
-        using CancellationTokenSource? timeout = limit is TimeSpan t ? new CancellationTokenSource(t, Services.TimeProvider) : null;
-        using CancellationTokenSource? linked = timeout is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
+        CancellationTokenSource? timeout = limit is TimeSpan t ? new CancellationTokenSource(t, Services.TimeProvider) : null;
+        CancellationTokenSource? linked = timeout is null ? null : CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
+        Frame? frame = context.Frame?.Clone();
+        void Release()
+        {
+            frame?.Dispose();
+            linked?.Dispose();
+            timeout?.Dispose();
+        }
         Task<StuckResolution>? call = null;
         try
         {
-            call = Services.StuckHandler.HandleAsync(context, linked?.Token ?? token);
+            call = Services.StuckHandler.HandleAsync(context with { Frame = frame }, linked?.Token ?? token);
             // WaitAsync also covers a handler that ignores its token.
             StuckResolution? resolution = limit is TimeSpan wait
                 ? await call.WaitAsync(wait, Services.TimeProvider, token)
@@ -565,6 +574,13 @@ public sealed class RunSession
         {
             _logger.LogError(ex, "The stuck handler failed.");
             return StuckResolution.Unresolved($"Stuck handler failed: {ex.Message}");
+        }
+        finally
+        {
+            if (call is null || call.IsCompleted)
+                Release();
+            else
+                _ = call.ContinueWith(_ => Release(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 
@@ -624,14 +640,20 @@ public sealed class RunSession
                 return Transition.Goto(resolution.NodeId);
             case StuckResolutionKind.JumpTo:
             {
-                // Tail call: the target module replaces the stuck one, called by the same caller.
-                if (IsRoot || !Project.Modules.TryGetValue(resolution.Module, out CompiledGraph? module))
+                // Tail call: the target module replaces the stuck one, called by the same caller. In the project
+                // graph there is no module to replace: the target is called from the stuck node instead.
+                if (!Project.Modules.TryGetValue(resolution.Module, out CompiledGraph? module))
                     break;
                 string? start = resolution.NodeId ?? module.EntryNodeId;
                 if (start is null || !module.Nodes.ContainsKey(start))
                     break;
                 if (!await TryReplayAsync(screen, resolution, token))
                     break;
+                if (IsRoot)
+                {
+                    PushModule(module, node.Id);
+                    return Transition.Goto(start);
+                }
                 string caller = Top.CallerNodeId!;
                 _stack.RemoveAt(_stack.Count - 1);
                 PushModule(module, caller);

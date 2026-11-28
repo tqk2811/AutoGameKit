@@ -17,7 +17,9 @@ namespace AutoGameKit.Runtime.Stuck;
 /// </item>
 /// <item>
 /// Progress (<see cref="MarkProgress"/>: a module return, <see cref="CommandContext.ReportProgress"/>) resets everything.
-/// Deliberate waits are taken out of the no-progress time (<see cref="ExcludeWait"/>).
+/// Deliberate waits are taken out of the no-progress time and also restart the cycle counting (<see cref="ExcludeWait"/>):
+/// a loop that waits on purpose (<c>find -> control.wait -> find</c> on a static screen) is polling, not an endless loop;
+/// the no-progress timeout (minus the waits) and the step limits remain its safety nets.
 /// </item>
 /// </list>
 /// </summary>
@@ -106,11 +108,15 @@ internal sealed class ProgressMonitor
         _seen.Clear();
     }
 
-    /// <summary>Time spent in a deliberate wait does not count as time without progress.</summary>
+    /// <summary>
+    /// A deliberate wait: its time does not count as time without progress, and the node sequence is forgotten, so a
+    /// cycle containing a wait is never counted as repeated.
+    /// </summary>
     public void ExcludeWait(TimeSpan waited)
     {
         if (waited <= TimeSpan.Zero)
             return;
+        ResetCycle();
         DateTimeOffset now = _time.GetUtcNow();
         _lastProgress = _lastProgress + waited > now ? now : _lastProgress + waited;
     }

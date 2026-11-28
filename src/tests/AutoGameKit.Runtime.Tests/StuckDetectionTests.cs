@@ -178,16 +178,59 @@ public class StuckDetectionTests
     }
 
     [Fact]
-    public async Task JumpToModule_FromTheProjectGraph_IsUnresolved()
+    public async Task JumpToModule_FromTheProjectGraph_CallsTheModule_FromTheStuckNode()
     {
-        GraphModel root = Flow([Node("start", "flow.entry"), Node("x", "test.branch", ("branch", "timeout"))], Edge("start", "next", "x"));
+        // Stuck in the project graph: there is no module to replace, so the target is called from the stuck node
+        // and its result comes back on that node's branches.
+        GraphModel root = Flow(
+            [Node("start", "flow.entry"), Node("x", "test.branch", ("branch", "timeout"), ("branches", "next,success")), Node("done", "flow.return", ("result", "fixed"))],
+            Edge("start", "next", "x"), Edge("x", "success", "done"));
         ModuleModel other = Module("Other", Flow([Node("in", "flow.entry"), Node("r", "flow.return", ("result", "success"))], Edge("in", "next", "r")));
         RecordingStuckHandler handler = new(_ => StuckResolution.JumpTo("Other", null));
         RunSession session = CreateSession(Project(root, other), services: new RuntimeServices { StuckHandler = handler });
 
         RunResult result = await session.RunAsync(Token);
 
+        Assert.Equal(SessionState.Completed, result.State);
+        Assert.Equal("fixed", result.Result);
+        Assert.Single(handler.Contexts);
+    }
+
+    [Fact]
+    public async Task StuckHandler_AbandonedByTheTimeout_StillReadsAValidFrame()
+    {
+        LateStuckHandler handler = new();
+        RunSession session = CreateSession(StuckAtX(), services: new RuntimeServices { StuckHandler = handler },
+            options: new RunOptions { StuckHandlerTimeout = TimeSpan.FromMilliseconds(100) });
+
+        RunResult result = await session.RunAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
+        handler.Release.SetResult();
+        Size size = await handler.Read.Task.WaitAsync(TimeSpan.FromSeconds(30), Token);
+
         Assert.Equal(SessionState.Stuck, result.State);
+        Assert.True(size.Width > 0 && size.Height > 0);
+    }
+
+    [Fact]
+    public async Task WaitLoop_OnAStaticScreen_IsNotARepeatedState()
+    {
+        // find -> control.wait -> find ... on a frozen screen: polling on purpose, not an endless loop.
+        GraphModel loop = Flow(
+            [
+                Node("in", "flow.entry"),
+                Node("find", "test.branch", ("capture", true)),
+                Node("wait", "control.wait", ("durationMs", 1)),
+                Node("count", "data.increment", ("variable", "n")),
+                Node("more", "control.if", ("condition", "n < 10")),
+                Node("ok", "flow.return", ("result", "success")),
+            ],
+            Edge("in", "next", "find"), Edge("find", "next", "wait"), Edge("wait", "next", "count"), Edge("count", "next", "more"),
+            Edge("more", "true", "find"), Edge("more", "false", "ok"));
+        ProjectModel project = WithMain(loop) with { Variables = [new VariableDefinition { Name = "n", Type = VariableType.Integer, Default = JsonSerializer.SerializeToElement(0) }] };
+
+        RunResult result = await CreateSession(project, options: new RunOptions { MaxCycleRepeats = 3 }).RunAsync(Token);
+
+        Assert.Equal(SessionState.Completed, result.State);
     }
 
     [Fact]
@@ -336,6 +379,27 @@ public class StuckDetectionTests
         {
             Contexts.Add(context);
             return Task.FromResult(decide(context));
+        }
+    }
+
+    // Ignores its token: answers only after the session gave up on it, then reads the frame it was given.
+    private sealed class LateStuckHandler : IStuckHandler
+    {
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<Size> Read { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<StuckResolution> HandleAsync(StuckContext context, CancellationToken cancellationToken)
+        {
+            await Release.Task;
+            try
+            {
+                Read.SetResult(context.Frame!.Image.Size);
+            }
+            catch (Exception ex)
+            {
+                Read.SetException(ex);
+            }
+            return StuckResolution.Unresolved();
         }
     }
 

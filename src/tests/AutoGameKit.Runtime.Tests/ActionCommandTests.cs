@@ -7,6 +7,7 @@ using AutoGameKit.Runtime.Enums;
 using AutoGameKit.Runtime.Interfaces;
 using AutoGameKit.Runtime.Models;
 using AutoGameKit.Runtime.Tests.Fakes;
+using Microsoft.Extensions.Time.Testing;
 using static AutoGameKit.Runtime.Tests.Fakes.Projects;
 
 namespace AutoGameKit.Runtime.Tests;
@@ -231,19 +232,36 @@ public class ActionCommandTests
     }
 
     [Fact]
-    public void AiBudget_Refund_GivesBackTheNewestCall_AndIgnoresAnEmptyBudget()
+    public void AiBudget_Refund_GivesBackItsOwnCall_Once()
     {
         AiCallLimiter limiter = new(callsPerHour: 2);
         Interfaces.IAiCallBudget budget = limiter.GetBudget("a");
 
-        budget.Refund();
+        budget.Refund(default);
         Assert.Equal(2, budget.Remaining);
-        Assert.True(budget.TryConsume());
-        Assert.True(budget.TryConsume());
-        budget.Refund();
+        Assert.True(budget.TryAcquire(out AiCallTicket first));
+        Assert.True(budget.TryAcquire(out _));
+        budget.Refund(first);
+        budget.Refund(first);
         Assert.Equal(1, budget.Remaining);
-        Assert.True(budget.TryConsume());
-        Assert.False(budget.TryConsume());
+        Assert.True(budget.TryAcquire(out _));
+        Assert.False(budget.TryAcquire(out _));
+    }
+
+    [Fact]
+    public void AiBudget_RefundOfACallAlreadyOutOfTheWindow_DoesNotGiveBackANewerCall()
+    {
+        FakeTimeProvider time = new();
+        AiCallLimiter limiter = new(callsPerHour: 2, time);
+        Interfaces.IAiCallBudget budget = limiter.GetBudget("a");
+
+        Assert.True(budget.TryAcquire(out AiCallTicket old)); // old call, refunded late
+        time.Advance(TimeSpan.FromMinutes(30));
+        Assert.True(budget.TryAcquire(out _)); // newer call that did reach a model
+        time.Advance(TimeSpan.FromMinutes(31));
+        budget.Refund(old);
+
+        Assert.Equal(1, budget.Remaining);
     }
 
     private sealed class ThrowingAdvisor : IAiAdvisor
