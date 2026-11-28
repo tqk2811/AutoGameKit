@@ -25,6 +25,23 @@ Mục `[Cao]` xếp lên đầu.
 - Vị trí dự kiến: nhóm lệnh `Commands/Application` trong `src/AutoGameKit.Runtime`, cần API khởi động lại ở `AutoGameKit.Device`/`AutoGameKit.Android`.
 - Ngày ghi: 2026-11-28.
 
+### [Vừa] Editor/MCP chưa có công cụ ảnh mẫu (chụp màn hình, cắt vùng)
+
+- **Vấn đề:** Plan 8.2 nhóm "Ảnh mẫu" (chụp màn hình thiết bị, cắt vùng làm ảnh mẫu, ghi `crops/`) chưa làm, cả trong
+  Editor lẫn MCP. Tham số `template`/`region`/`point` trong khung thuộc tính hiện chỉ là ô chữ
+  ([MainWindow.xaml](../src/AutoGameKit.Editor/MainWindow.xaml), [ParameterText.cs](../src/AutoGameKit.Editor/Helpers/ParameterText.cs)),
+  chưa có chọn file, xem trước ảnh hay kéo vùng trên ảnh chụp. MCP chỉ có `list_assets`.
+- **Vì sao:** soạn kịch bản nhận diện ảnh mà phải tự chụp, tự cắt bằng tool ngoài thì mục tiêu "không cần sửa JSON" của giai đoạn 4 chưa trọn.
+- Ngày ghi: 2026-11-28.
+
+### [Vừa] Editor/MCP chưa xem được kho tình huống
+
+- **Vấn đề:** chưa có tool MCP "tra các tình huống kẹt gần đây và cách đã xử lý" (Plan 8.2) và chưa có màn duyệt mẫu do AI tạo
+  (Plan 4: duyệt hoặc chuyển thành module chính thức). Kho Qdrant cục bộ chỉ mở trong lúc chạy thử
+  ([AgentHandlerFactory.cs](../src/AutoGameKit.Editor/Agents/AgentHandlerFactory.cs)), chạy xong là đóng.
+- **Vì sao:** mẫu AI tạo ra để ở trạng thái chờ duyệt, không có chỗ duyệt thì người dùng không kiểm soát được hành vi bot.
+- Ngày ghi: 2026-11-28.
+
 ### [Thấp] `RunOptions` chưa đọc được từ setting của dự án
 
 - **Vấn đề:** `RunOptions` chỉ truyền từ code ([RunSession.cs:74](../src/AutoGameKit.Runtime/RunSession.cs#L74),
@@ -40,4 +57,26 @@ Mục `[Cao]` xếp lên đầu.
   ([RunSession.cs:381](../src/AutoGameKit.Runtime/RunSession.cs#L381)), nên một vòng `data.set` → `control.if` → `data.set`
   vô hạn chạy hết CPU tới khi hết `NoProgressTimeout` (mặc định 10 phút) và làm đầy lịch sử bước.
 - **Vì sao:** lỗi sơ đồ kiểu này dễ gặp khi soạn; nên chặn sớm bằng trần số bước tính toán liên tiếp không có lệnh tác động thiết bị.
+- Ngày ghi: 2026-11-28.
+
+### [Thấp] Editor còn thiếu vài thao tác soạn thảo
+
+- **Vấn đề:** chưa sửa được biến (project/module), setting dự án, mô tả module trong UI (MCP cũng chưa có tool cho biến/setting);
+  chưa copy/paste nút; chạy thử chỉ một thiết bị, chưa có Pause/Resume; log của Runtime (`ILogger`) chưa đổ vào khung log
+  (chỉ có sự kiện bước/trạng thái, [RunController.cs](../src/AutoGameKit.Editor/Services/RunController.cs)).
+- **Vì sao:** Plan 8 chốt chạy song song nhiều thiết bị; biến và setting hiện phải sửa JSON tay.
+- Ngày ghi: 2026-11-28.
+
+### [Thấp] MCP ghi tác giả chung là `agent:mcp`
+
+- **Vấn đề:** mọi sửa đổi qua MCP ghi `EditAuthor.Agent("mcp")` ([GraphTools.cs](../src/AutoGameKit.Editor/Mcp/GraphTools.cs)),
+  chưa phân biệt agent nào (server chạy stateless nên chưa lấy `ClientInfo`).
+- **Vì sao:** Plan 8.2 "mỗi lần sửa ghi lại ai sửa"; nhiều agent cùng nối thì lịch sử không phân biệt được.
+- Ngày ghi: 2026-11-28.
+
+### [Thấp] Chưa có test giao diện WPF của Editor
+
+- **Vấn đề:** test chỉ phủ ViewModel, MCP và RunController ([AutoGameKit.Editor.Tests](../src/tests/AutoGameKit.Editor.Tests));
+  XAML (binding Nodify, kéo thả từ bảng lệnh, double-click vào module) chỉ được chạy thử tay một lần.
+- **Vì sao:** lỗi binding XAML không làm hỏng build, chỉ lộ khi mở app.
 - Ngày ghi: 2026-11-28.

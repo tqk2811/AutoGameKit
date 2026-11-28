@@ -8,5 +8,20 @@
         "DebugTarget": "AutoGameKit.Qdrant.Launcher"
       }
     ]
+  },
+  {
+    "Name": "Qdrant + Editor",
+    "Projects": [
+      {
+        "Path": "tools\\AutoGameKit.Qdrant.Launcher\\AutoGameKit.Qdrant.Launcher.csproj",
+        "Action": "Start",
+        "DebugTarget": "AutoGameKit.Qdrant.Launcher"
+      },
+      {
+        "Path": "AutoGameKit.Editor\\AutoGameKit.Editor.csproj",
+        "Action": "Start",
+        "DebugTarget": "AutoGameKit.Editor"
+      }
+    ]
   }
 ]
