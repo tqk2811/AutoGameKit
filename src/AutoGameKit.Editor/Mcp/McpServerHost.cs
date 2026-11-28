@@ -97,11 +97,11 @@ public sealed class McpServerHost : IAsyncDisposable
         app.MapMcp(EndpointPath);
         try
         {
-            await app.StartAsync(cancellationToken);
+            await app.StartAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            await app.DisposeAsync();
+            await app.DisposeAsync().ConfigureAwait(false);
             throw;
         }
         _app = app;
@@ -118,11 +118,16 @@ public sealed class McpServerHost : IAsyncDisposable
         Endpoint = null;
         if (app is null)
             return;
-        await app.StopAsync();
-        await app.DisposeAsync();
+        // On the thread pool: some awaits inside the web host capture the caller's context, and the Editor stops the
+        // server from a blocked UI thread at exit.
+        await Task.Run(async () =>
+        {
+            await app.StopAsync().ConfigureAwait(false);
+            await app.DisposeAsync().ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync() => await StopAsync();
+    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
 
     private static bool HasKey(HttpRequest request, byte[] expected)
     {

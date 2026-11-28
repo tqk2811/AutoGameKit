@@ -23,6 +23,8 @@ public partial class App : Application
     private McpServerHost? _mcp;
     private MainViewModel? _main;
 
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(20);
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -54,11 +56,26 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        // WPF has no async exit hook: block here, the window is already closed.
+        // WPF has no async exit hook: block here, the window is already closed. The disposal runs on the thread
+        // pool so no continuation needs this (blocked) UI thread, and the wait is bounded so exit never hangs.
+        McpServerHost? mcp = _mcp;
+        RunController? runs = _runs;
+        Task shutdown = Task.Run(async () =>
+        {
+            try
+            {
+                if (mcp is not null)
+                    await mcp.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (runs is not null)
+                    await runs.DisposeAsync().ConfigureAwait(false);
+            }
+        });
         try
         {
-            _mcp?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            _runs?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            shutdown.Wait(ShutdownTimeout);
         }
         catch (Exception)
         {

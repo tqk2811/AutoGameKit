@@ -118,7 +118,7 @@ public sealed class RunController : IAsyncDisposable
         try
         {
             AddLog("info", $"Opening {device}...");
-            IDevice opened = await _devices.OpenAsync(device, cancellationToken);
+            IDevice opened = await _devices.OpenAsync(device, cancellationToken).ConfigureAwait(false);
             RuntimeServices services = new() { LoggerFactory = _loggerFactory };
             if (directory is not null)
             {
@@ -135,7 +135,7 @@ public sealed class RunController : IAsyncDisposable
                     },
                 };
             }
-            agent = await _agents.CreateAsync(_settings(), directory, cancellationToken);
+            agent = await _agents.CreateAsync(_settings(), directory, cancellationToken).ConfigureAwait(false);
             if (agent is not null)
             {
                 services = services.WithAgentStuckHandler(agent.Handler);
@@ -169,7 +169,7 @@ public sealed class RunController : IAsyncDisposable
         {
             templates?.Dispose();
             if (agent is not null)
-                await agent.DisposeAsync();
+                await agent.DisposeAsync().ConfigureAwait(false);
             lock (_sync)
             {
                 _run = null;
@@ -211,8 +211,8 @@ public sealed class RunController : IAsyncDisposable
         Stop();
         Task run = WaitAsync();
         // A start still opening the device is not waited for: its placeholder task never completes.
-        await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10)));
-        await _devices.DisposeAsync();
+        await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        await _devices.DisposeAsync().ConfigureAwait(false);
     }
 
     internal void AddLog(string level, string message)
@@ -255,7 +255,7 @@ public sealed class RunController : IAsyncDisposable
     {
         try
         {
-            IReadOnlyList<RunResult> results = await coordinator.RunAsync(snapshot, _session.Registry, [device], 1, token, directory);
+            IReadOnlyList<RunResult> results = await coordinator.RunAsync(snapshot, _session.Registry, [device], 1, token, directory).ConfigureAwait(false);
             foreach (RunResult result in results)
             {
                 AddLog(result.State == SessionState.Completed ? "info" : "warn",
@@ -279,7 +279,7 @@ public sealed class RunController : IAsyncDisposable
             {
                 try
                 {
-                    await agent.DisposeAsync();
+                    await agent.DisposeAsync().ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {

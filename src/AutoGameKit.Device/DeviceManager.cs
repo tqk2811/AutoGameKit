@@ -67,7 +67,7 @@ public sealed class DeviceManager : IAsyncDisposable
     {
         lock (_sync)
             ThrowIfDisposed();
-        IReadOnlyList<DeviceInfo>[] lists = await Task.WhenAll(_providers.Select(x => x.ListAsync(cancellationToken)));
+        IReadOnlyList<DeviceInfo>[] lists = await Task.WhenAll(_providers.Select(x => x.ListAsync(cancellationToken))).ConfigureAwait(false);
         return lists.SelectMany(x => x).ToList();
     }
 
@@ -116,12 +116,12 @@ public sealed class DeviceManager : IAsyncDisposable
             // and a failing dispose cannot stop the reopen.
             Observe(DisposeEntryAsync(dead));
         }
-        return await entry.OpenTask.WaitAsync(cancellationToken);
+        return await entry.OpenTask.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Opens every device in <paramref name="infos"/> in parallel.</summary>
     public async Task<IReadOnlyList<IDevice>> OpenAllAsync(IEnumerable<DeviceInfo> infos, CancellationToken cancellationToken = default)
-        => await Task.WhenAll(infos.Select(x => OpenAsync(x, cancellationToken)));
+        => await Task.WhenAll(infos.Select(x => OpenAsync(x, cancellationToken))).ConfigureAwait(false);
 
     /// <summary>
     /// Closes and disposes an opened device. An open still running is waited for (and its callers get
@@ -137,7 +137,7 @@ public sealed class DeviceManager : IAsyncDisposable
                 return;
             entry.State = EntryState.Closed;
         }
-        await DisposeEntryAsync(entry);
+        await DisposeEntryAsync(entry).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -159,7 +159,7 @@ public sealed class DeviceManager : IAsyncDisposable
 
         using SemaphoreSlim? gate = maxParallel is int n ? new SemaphoreSlim(n, n) : null;
         Task<DeviceRunResult>[] tasks = devices.Select(device => RunOneAsync(device, work, gate, cancellationToken)).ToArray();
-        return await Task.WhenAll(tasks);
+        return await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
     private static async Task<DeviceRunResult> RunOneAsync(
@@ -167,18 +167,18 @@ public sealed class DeviceManager : IAsyncDisposable
     {
         // Leave the caller's thread right away so a work item that blocks before its first await
         // cannot delay the other devices.
-        await Task.Yield();
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         Stopwatch stopwatch = Stopwatch.StartNew();
         bool entered = false;
         try
         {
             if (gate is not null)
             {
-                await gate.WaitAsync(cancellationToken);
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 entered = true;
                 stopwatch.Restart();
             }
-            await work(device, cancellationToken);
+            await work(device, cancellationToken).ConfigureAwait(false);
             return new DeviceRunResult { Device = device, Elapsed = stopwatch.Elapsed };
         }
         catch (Exception ex)
@@ -211,19 +211,19 @@ public sealed class DeviceManager : IAsyncDisposable
             }
             task = _disposeTask;
         }
-        await task;
+        await task.ConfigureAwait(false);
     }
 
     private static async Task DisposeEntriesAsync(List<Entry> entries)
     {
         // Leave the lock of DisposeAsync before awaiting anything.
-        await Task.Yield();
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         List<Exception> errors = [];
         foreach (Entry entry in entries)
         {
             try
             {
-                await DisposeEntryAsync(entry);
+                await DisposeEntryAsync(entry).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -240,7 +240,7 @@ public sealed class DeviceManager : IAsyncDisposable
         IDevice device;
         try
         {
-            device = await provider.OpenAsync(entry.Info, CancellationToken.None);
+            device = await provider.OpenAsync(entry.Info, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -271,7 +271,7 @@ public sealed class DeviceManager : IAsyncDisposable
         Exception? disposeError = null;
         try
         {
-            await device.DisposeAsync();
+            await device.DisposeAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -291,14 +291,14 @@ public sealed class DeviceManager : IAsyncDisposable
         IDevice device;
         try
         {
-            device = await entry.OpenTask;
+            device = await entry.OpenTask.ConfigureAwait(false);
         }
         catch (Exception)
         {
             // Open failed, or saw the entry closed and disposed the device itself.
             return;
         }
-        await device.DisposeAsync();
+        await device.DisposeAsync().ConfigureAwait(false);
     }
 
     /// <summary>Caller holds <see cref="_sync"/>.</summary>
