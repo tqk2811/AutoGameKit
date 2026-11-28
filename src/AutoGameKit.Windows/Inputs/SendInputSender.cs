@@ -47,6 +47,10 @@ internal sealed class SendInputSender : IWindowInputSender
             }
         }, cancellationToken);
 
+    /// <summary>
+    /// Drags with the real mouse. The foreground window is checked once, before the gesture starts, not
+    /// between moves. When cancelled, the button is released where the cursor is, without a last move.
+    /// </summary>
     public Task SwipeAsync(Point from, Point to, TimeSpan duration, TimeSpan step, CancellationToken cancellationToken)
         => RunAsync(async () =>
         {
@@ -55,6 +59,7 @@ internal sealed class SendInputSender : IWindowInputSender
             Point end = ToScreen(to);
             Send(Mouse(start, NativeMethods.MOUSEEVENTF_MOVE));
             Send(Mouse(start, NativeMethods.MOUSEEVENTF_LEFTDOWN));
+            Point current = start;
             try
             {
                 for (int i = 1; i < steps; i++)
@@ -62,13 +67,15 @@ internal sealed class SendInputSender : IWindowInputSender
                     await Task.Delay(step, cancellationToken);
                     Point p = new(start.X + (end.X - start.X) * i / steps, start.Y + (end.Y - start.Y) * i / steps);
                     Send(Mouse(p, NativeMethods.MOUSEEVENTF_MOVE));
+                    current = p;
                 }
                 await Task.Delay(step, cancellationToken);
+                Send(Mouse(end, NativeMethods.MOUSEEVENTF_MOVE));
+                current = end;
             }
             finally
             {
-                TrySend(Mouse(end, NativeMethods.MOUSEEVENTF_MOVE));
-                TrySend(Mouse(end, NativeMethods.MOUSEEVENTF_LEFTUP));
+                TrySend(Mouse(current, NativeMethods.MOUSEEVENTF_LEFTUP));
             }
         }, cancellationToken);
 

@@ -40,6 +40,26 @@ public class AndroidDeviceTests
     }
 
     [Fact]
+    public async Task DisposeAsync_SecondCallWaitsUntilChannelIsDisposed()
+    {
+        TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeAndroidChannel channel = new(new Size(10, 10)) { DisposeGate = gate.Task };
+        AndroidDevice device = CreateDevice(channel);
+
+        Task first = device.DisposeAsync().AsTask();
+        await channel.DisposeStarted.Task.WaitAsync(Guard, Ct);
+        Task second = device.DisposeAsync().AsTask();
+
+        await Task.Delay(200, Ct);
+        Assert.False(second.IsCompleted);
+        Assert.False(channel.IsDisposed);
+        gate.SetResult();
+        await second.WaitAsync(Guard, Ct);
+        await first.WaitAsync(Guard, Ct);
+        Assert.True(channel.IsDisposed);
+    }
+
+    [Fact]
     public async Task DisposeAsync_WaitsForRunningCaptureBeforeDisposingChannel()
     {
         TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);

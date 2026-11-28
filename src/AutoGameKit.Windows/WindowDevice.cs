@@ -42,7 +42,8 @@ public sealed class WindowDevice : IDevice
     // Never disposed: it is only waited asynchronously (no wait handle), and dispose drains the gate
     // instead, so nobody can be holding it when the device goes away.
     private readonly SemaphoreSlim _captureLock = new(1, 1);
-    private int _disposing;
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
     private int _disconnected;
 
     private WindowDevice(DeviceInfo info, WindowHelper window, WindowHelper target, IWindowFrameSource capture, WindowDeviceOptions options)
@@ -150,12 +151,18 @@ public sealed class WindowDevice : IDevice
         await _input.TextAsync(text, _options.TextCharDelay, op.Token);
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>Every call waits for the same, complete dispose (gate drained, capture disposed).</summary>
+    public ValueTask DisposeAsync()
     {
-        bool first = Interlocked.Exchange(ref _disposing, 1) == 0;
+        lock (_disposeLock)
+            _disposeTask ??= DisposeCoreAsync();
+        return new ValueTask(_disposeTask);
+    }
+
+    private async Task DisposeCoreAsync()
+    {
         await _gate.CloseAsync();
-        if (first)
-            _capture.Dispose();
+        _capture.Dispose();
     }
 
     private async Task PressAsync(Point point, TimeSpan hold, CancellationToken cancellationToken)
@@ -192,7 +199,20 @@ public sealed class WindowDevice : IDevice
     private WindowDeviceException Gone()
     {
         if (Interlocked.Exchange(ref _disconnected, 1) == 0)
-            Disconnected?.Invoke(this, EventArgs.Empty);
+        {
+            // Not inside the operation that noticed it: that one still holds the gate.
+            ThreadPool.QueueUserWorkItem(static device =>
+            {
+                try
+                {
+                    device.Disconnected?.Invoke(device, EventArgs.Empty);
+                }
+                catch (Exception)
+                {
+                    // A throwing handler must not take the process down from a pool thread.
+                }
+            }, this, preferLocal: false);
+        }
         return new WindowDeviceException(Info.Id, "Window no longer exists.");
     }
 }

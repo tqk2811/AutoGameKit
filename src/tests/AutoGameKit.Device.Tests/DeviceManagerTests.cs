@@ -32,6 +32,46 @@ public class DeviceManagerTests
             new FakeDeviceProvider(DevicePlatform.Android, 1)]));
 
     [Fact]
+    public async Task OpenAsync_OpenFailsAfterEveryCallerCancelled_NoUnobservedException()
+    {
+        int unobserved = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            Interlocked.Increment(ref unobserved);
+            e.SetObserved();
+        };
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            FakeDeviceProvider provider = new(DevicePlatform.Android, 1) { OpenGate = gate.Task };
+            await using DeviceManager manager = new([provider]);
+            using CancellationTokenSource cts = new();
+
+            Task<IDevice> open = manager.OpenAsync(provider.Devices[0], cts.Token);
+            await provider.OpenStarted.WaitAsync(Guard, Ct);
+            await cts.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => open);
+
+            gate.SetException(new InvalidOperationException("Simulated late open failure."));
+            // The failed open removes its entry from the manager; give it time to run.
+            await Task.Delay(300, Ct);
+            open = null!;
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            Assert.Equal(0, Volatile.Read(ref unobserved));
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    [Fact]
     public async Task OpenAsync_ConcurrentCallsForSameDevice_OpenOnce()
     {
         TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);

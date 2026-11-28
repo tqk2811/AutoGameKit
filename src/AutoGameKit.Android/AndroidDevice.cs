@@ -29,7 +29,8 @@ public sealed class AndroidDevice : IAndroidDevice
     private readonly IAndroidChannel _channel;
     private readonly DeviceOperationGate _gate;
     private int _disconnected;
-    private int _disposing;
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
 
     internal AndroidDevice(DeviceInfo info, AdbCommandRunner runner, IAndroidChannel channel)
     {
@@ -153,12 +154,17 @@ public sealed class AndroidDevice : IAndroidDevice
         return await _runner.ShellAsync(command, op.Token);
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>Every call waits for the same, complete dispose (gate drained, channel disposed).</summary>
+    public ValueTask DisposeAsync()
     {
-        bool first = Interlocked.Exchange(ref _disposing, 1) == 0;
+        lock (_disposeLock)
+            _disposeTask ??= DisposeCoreAsync();
+        return new ValueTask(_disposeTask);
+    }
+
+    private async Task DisposeCoreAsync()
+    {
         await _gate.CloseAsync();
-        if (!first)
-            return;
         _runner.DeviceLost -= OnConnectionLost;
         _channel.Disconnected -= OnConnectionLost;
         await _channel.DisposeAsync();
@@ -167,8 +173,22 @@ public sealed class AndroidDevice : IAndroidDevice
     private void OnConnectionLost(object? sender, EventArgs e)
     {
         if (Interlocked.Exchange(ref _disconnected, 1) == 0 && !_gate.IsClosed)
-            Disconnected?.Invoke(this, EventArgs.Empty);
+            RaiseDisconnectedOnThreadPool();
     }
+
+    // Not inside the operation that noticed the loss: that one still holds the gate.
+    private void RaiseDisconnectedOnThreadPool()
+        => ThreadPool.QueueUserWorkItem(static device =>
+        {
+            try
+            {
+                device.Disconnected?.Invoke(device, EventArgs.Empty);
+            }
+            catch (Exception)
+            {
+                // A throwing handler must not take the process down from a pool thread.
+            }
+        }, this, preferLocal: false);
 
     /// <summary>
     /// Package and activity names go into a shell command line unquoted: allow only characters that

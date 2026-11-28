@@ -231,7 +231,10 @@ public class WindowDeviceIntegrationTests
         await Assert.ThrowsAsync<WindowDeviceException>(() => device.TapAsync(Point.Empty, Ct));
         await Assert.ThrowsAsync<WindowDeviceException>(() => device.TapAsync(Point.Empty, Ct));
 
-        Assert.Equal(1, raised);
+        // Raised on the thread pool, so it may land a moment after the failing call.
+        await WaitUntilAsync(() => Volatile.Read(ref raised) > 0, "the Disconnected event");
+        await Task.Delay(100, Ct);
+        Assert.Equal(1, Volatile.Read(ref raised));
     }
 
     /// <summary>

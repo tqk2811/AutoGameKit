@@ -27,7 +27,9 @@ public interface IDevice : IAsyncDisposable
 
     /// <summary>
     /// Raised at most once, when the device notices it is gone (<see cref="IsAlive"/> turns false for a
-    /// reason other than dispose). May be raised on any thread; handlers must not block.
+    /// reason other than dispose). Raised on a thread pool thread, never inside a device operation, so a
+    /// handler may call back into the device. Handlers must not block, and must not wait synchronously
+    /// for the dispose of this device (dispose waits for running operations, not for handlers).
     /// </summary>
     event EventHandler? Disconnected;
 

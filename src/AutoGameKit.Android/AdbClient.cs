@@ -79,6 +79,11 @@ internal sealed class AdbClient
             cancellationToken.ThrowIfCancellationRequested();
             throw new TimeoutException($"adb {string.Join(' ', arguments)} timed out after {Timeout} and was killed.");
         }
+        finally
+        {
+            // Any other failure (a pipe read throwing, ...) must not leave adb running either.
+            KillQuietly(process);
+        }
         return new AdbResult(process.ExitCode, await stdout, System.Text.Encoding.UTF8.GetString(await stderr));
     }
 
@@ -93,7 +98,8 @@ internal sealed class AdbClient
     {
         try
         {
-            process.Kill(entireProcessTree: false);
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
         {

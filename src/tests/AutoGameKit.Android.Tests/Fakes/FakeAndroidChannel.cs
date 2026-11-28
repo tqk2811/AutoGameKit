@@ -26,6 +26,11 @@ internal sealed class FakeAndroidChannel : IAndroidChannel
     /// <summary>When set, captures wait for it (lets a test hold a capture in flight).</summary>
     public Task? CaptureGate { get; set; }
 
+    /// <summary>When set, dispose waits for it before it finishes (lets a test hold a dispose in flight).</summary>
+    public Task? DisposeGate { get; set; }
+
+    public TaskCompletionSource DisposeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     public TaskCompletionSource CaptureStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public event EventHandler? Disconnected;
@@ -56,10 +61,12 @@ internal sealed class FakeAndroidChannel : IAndroidChannel
 
     public Task InputTextAsync(string text, CancellationToken cancellationToken) => Record($"text {text}");
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
+        DisposeStarted.TrySetResult();
+        if (DisposeGate is Task gate)
+            await gate;
         IsDisposed = true;
-        return ValueTask.CompletedTask;
     }
 
     private Task Record(string action)

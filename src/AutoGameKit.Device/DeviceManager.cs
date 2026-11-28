@@ -106,18 +106,15 @@ public sealed class DeviceManager : IAsyncDisposable
                 _entries[info.Key] = entry;
                 // Task.Run: a provider that blocks before its first await must not run inside the lock.
                 entry.OpenTask = Task.Run(() => OpenEntryAsync(provider, entry));
+                // Every caller may cancel and leave: a failure nobody awaits must not surface as unobserved.
+                Observe(entry.OpenTask);
             }
         }
         if (dead is not null)
         {
-            // The device is gone anyway; a failing dispose must not stop the reopen.
-            try
-            {
-                await DisposeEntryAsync(dead);
-            }
-            catch (Exception)
-            {
-            }
+            // The device is gone anyway: dispose in the background so this caller is not blocked by it,
+            // and a failing dispose cannot stop the reopen.
+            Observe(DisposeEntryAsync(dead));
         }
         return await entry.OpenTask.WaitAsync(cancellationToken);
     }
@@ -282,6 +279,11 @@ public sealed class DeviceManager : IAsyncDisposable
         }
         throw new ObjectDisposedException($"Device {entry.Info.Key} was closed while it was opening.", disposeError);
     }
+
+    /// <summary>Marks a fire-and-forget task's failure as observed.</summary>
+    private static void Observe(Task task)
+        => _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     /// <summary>Waits for the open of a closed entry and disposes its device, if the open owns one.</summary>
     private static async Task DisposeEntryAsync(Entry entry)
