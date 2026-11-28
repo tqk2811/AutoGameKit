@@ -1,6 +1,7 @@
 using System.Drawing.Imaging;
 using AutoGameKit.Agent;
 using AutoGameKit.Agent.Actions;
+using AutoGameKit.Agent.Enums;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
 using AutoGameKit.Runtime.Interfaces;
@@ -20,7 +21,9 @@ namespace AutoGameKit.Runtime.Agent;
 /// a replayed stored pattern takes nothing, an AI call takes one unit.</item>
 /// <item>The unit is refunded when the advisor failed (<see cref="AgentKind.AdvisorFailed"/>), threw, or was cancelled.
 /// A "gave up" answer or new advice was a real model call and stays counted.</item>
-/// <item>Jumps are checked against <see cref="StuckContext.AvailableNodes"/> (sanitizer, then converter); they stay in the stuck graph.</item>
+/// <item>Jumps are checked against <see cref="StuckContext.AvailableNodes"/> (sanitizer, then converter); they stay in the stuck graph.
+/// The store is searched in the stuck graph only (a null module is the project graph); a stored pattern of another
+/// module (store searched with <see cref="StuckResolverOptions.MatchModule"/> off) keeps its device actions but loses its jumps.</item>
 /// <item>No frame, no usable action, or any failure: <see cref="StuckResolution.Unresolved"/>. Cancellation propagates.</item>
 /// </list>
 /// Thread-safe as long as the embedder, store and advisor are.
@@ -108,7 +111,16 @@ public sealed class AgentStuckHandler : IStuckHandler
         string note = $"{NotePrefix}:{result.Source} {result.Kind}"
             + (result.SituationId is Guid id ? $" situation={id}" : "")
             + (result.Explanation is null ? "" : " - " + result.Explanation);
-        StuckResolution? resolution = AgentActionConverter.ToResolution(result.Actions, context.AvailableNodes, note, _logger);
+        IReadOnlyList<AgentAction> actions = result.Actions;
+        if (result.Kind == AgentKind.ReplayPattern && result.PatternContext is SituationContext saved
+            && !string.Equals(saved.ModuleId, context.Module, StringComparison.OrdinalIgnoreCase))
+        {
+            // Node ids belong to the graph the pattern was saved in: a jump would land on a same-named node of another graph.
+            _logger.LogWarning("Pattern {Id} was saved in {PatternModule}, stuck is in {Module}: dropping its jumps.",
+                result.SituationId, saved.ModuleId ?? "<project>", context.Module ?? "<project>");
+            actions = actions.Where(x => x.Kind != AgentActionKind.JumpToNode).ToList();
+        }
+        StuckResolution? resolution = AgentActionConverter.ToResolution(actions, context.AvailableNodes, note, _logger);
         if (resolution is null)
         {
             _logger.LogWarning("Agent answer for {Device} has no action Runtime can replay.", context.DeviceKey);

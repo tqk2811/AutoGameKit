@@ -32,7 +32,7 @@ public sealed class InMemorySituationStore : ISituationStore
         ArgumentNullException.ThrowIfNull(query);
         IReadOnlyList<SituationMatch> matches = _records.Values
             .Where(x => x.Context.ProjectId == query.ProjectId)
-            .Where(x => query.ModuleId is null || x.Context.ModuleId == query.ModuleId)
+            .Where(x => !query.FiltersModule || x.Context.ModuleId == query.ModuleId)
             .Where(x => SituationScoring.IsReplayable(x.Status, query.IncludePending))
             .Where(x => x.Embedding.Length == query.Embedding.Length)
             .Select(x => (Record: x, Similarity: Dot(x.Embedding, query.Embedding)))

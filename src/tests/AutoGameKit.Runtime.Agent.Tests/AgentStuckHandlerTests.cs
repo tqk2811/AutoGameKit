@@ -1,4 +1,5 @@
 using System.Drawing;
+using AutoGameKit.Agent;
 using AutoGameKit.Agent.Enums;
 using AutoGameKit.Agent.Interfaces;
 using AutoGameKit.Agent.Models;
@@ -107,12 +108,14 @@ public sealed class AgentStuckHandlerTests : IDisposable
         AvailableNodes = ["battle", "home"],
     };
 
-    private async Task SaveApprovedAsync(params AgentAction[] actions)
+    private Task SaveApprovedAsync(params AgentAction[] actions) => SaveApprovedInAsync("Main", actions);
+
+    private async Task SaveApprovedInAsync(string? module, params AgentAction[] actions)
         => await _store.SaveAsync(new SituationRecord
         {
             Id = Guid.NewGuid(),
             Embedding = FakeEmbedder.Vector,
-            Context = new SituationContext { ProjectId = "proj", ModuleId = "Main", ScreenWidth = 20, ScreenHeight = 10 },
+            Context = new SituationContext { ProjectId = "proj", ModuleId = module, ScreenWidth = 20, ScreenHeight = 10 },
             Actions = actions,
             Source = SituationSource.Human,
             Status = SituationStatus.Approved,
@@ -157,6 +160,42 @@ public sealed class AgentStuckHandlerTests : IDisposable
         Assert.Equal([ReplayAction.Back()], resolution.Actions);
         Assert.Equal(0, _advisor.Calls);
         Assert.Empty(_budget.Acquired);
+    }
+
+    [Fact]
+    public async Task StuckInProjectGraph_DoesNotReplayPatternOfAModule()
+    {
+        // "home" exists in both graphs: a module pattern must not jump the project graph to its own "home".
+        await SaveApprovedInAsync("Main", new AgentAction { Kind = AgentActionKind.JumpToNode, NodeId = "home" });
+
+        StuckResolution resolution = await CreateHandler(noAdvisor: true).HandleAsync(CreateContext() with { Module = null }, Token);
+
+        Assert.Equal(RuntimeKind.Unresolved, resolution.Kind);
+    }
+
+    [Fact]
+    public async Task StuckInProjectGraph_ReplaysPatternOfTheProjectGraph()
+    {
+        await SaveApprovedInAsync(null, new AgentAction { Kind = AgentActionKind.JumpToNode, NodeId = "home" });
+
+        StuckResolution resolution = await CreateHandler(noAdvisor: true).HandleAsync(CreateContext() with { Module = null }, Token);
+
+        Assert.Equal(RuntimeKind.JumpTo, resolution.Kind);
+        Assert.Equal("home", resolution.NodeId);
+    }
+
+    [Fact]
+    public async Task PatternOfAnotherModule_KeepsDeviceActions_ButDropsItsJump()
+    {
+        await SaveApprovedInAsync("Shop",
+            new AgentAction { Kind = AgentActionKind.Back },
+            new AgentAction { Kind = AgentActionKind.JumpToNode, NodeId = "home" });
+        AgentStuckHandler handler = new(new FakeEmbedder(), _store, null, new StuckResolverOptions { MatchModule = false });
+
+        StuckResolution resolution = await handler.HandleAsync(CreateContext(), Token);
+
+        Assert.Equal(RuntimeKind.Retry, resolution.Kind);
+        Assert.Equal([ReplayAction.Back()], resolution.Actions);
     }
 
     [Fact]

@@ -85,6 +85,7 @@ public sealed class StuckResolver
                 Kind = StuckResolutionKind.ReplayPattern,
                 Actions = actions,
                 SituationId = stored.Id,
+                PatternContext = stored.Context,
                 Similarity = match.Similarity,
                 Explanation = _sanitizer.TrimExplanation(stored.Explanation),
                 Source = RagSource,
@@ -174,6 +175,8 @@ public sealed class StuckResolver
                 Embedding = embedding,
                 ProjectId = request.Context.ProjectId,
                 ModuleId = _options.MatchModule ? request.Context.ModuleId : null,
+                // A null module is the project graph, not "any module": node ids of other graphs would jump wrong.
+                MatchModule = _options.MatchModule,
                 TopK = _options.TopK,
                 MinSimilarity = _options.MinSimilarity,
                 IncludePending = _options.ReplayPendingPatterns,

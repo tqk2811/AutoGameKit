@@ -7,7 +7,7 @@ public sealed record StuckResolverOptions
 
     public int TopK { get; init; } = 5;
 
-    /// <summary>Restrict the look-up to the current module (falls back to the whole project when null module).</summary>
+    /// <summary>Restrict the look-up to the current graph: same module, or the project graph only when the module is null.</summary>
     public bool MatchModule { get; init; } = true;
 
     /// <summary>Replay unreviewed AI patterns (they need replays to earn a score).</summary>

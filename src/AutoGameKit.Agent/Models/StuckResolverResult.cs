@@ -12,6 +12,9 @@ public sealed record StuckResolverResult
     /// <summary>Pattern to report the replay outcome for (<c>StuckResolver.ReportOutcomeAsync</c>).</summary>
     public Guid? SituationId { get; init; }
 
+    /// <summary>Context the replayed pattern was saved with (<see cref="StuckResolutionKind.ReplayPattern"/> only).</summary>
+    public SituationContext? PatternContext { get; init; }
+
     /// <summary>Similarity of the replayed pattern.</summary>
     public float? Similarity { get; init; }
 

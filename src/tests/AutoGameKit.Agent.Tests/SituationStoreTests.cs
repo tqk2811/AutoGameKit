@@ -78,6 +78,25 @@ public abstract class SituationStoreContractTests
     }
 
     [Fact]
+    public async Task Search_MatchModuleWithNullModule_ReturnsOnlyProjectGraphSituations()
+    {
+        ISituationStore store = await CreateStoreAsync();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SituationRecord root = TestData.Record(TestData.Vector(Dimension, 5), moduleId: null);
+        SituationRecord inModule = TestData.Record(TestData.Vector(Dimension, 5), moduleId: "login");
+        await store.SaveAsync(root, ct);
+        await store.SaveAsync(inModule, ct);
+
+        IReadOnlyList<SituationMatch> rootOnly = await store.SearchAsync(
+            new SituationQuery { Embedding = TestData.Vector(Dimension, 5), ProjectId = "p1", MatchModule = true }, ct);
+        IReadOnlyList<SituationMatch> any = await store.SearchAsync(
+            new SituationQuery { Embedding = TestData.Vector(Dimension, 5), ProjectId = "p1" }, ct);
+
+        Assert.Equal([root.Id], rootOnly.Select(x => x.Record.Id).ToArray());
+        Assert.Equal(2, any.Count);
+    }
+
+    [Fact]
     public async Task SaveGet_RoundTripsAllFields()
     {
         ISituationStore store = await CreateStoreAsync();
