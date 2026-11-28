@@ -22,6 +22,14 @@ public sealed class CommandRegistry
         return registry;
     }
 
+    /// <summary>
+    /// Raised after definitions were added (once per <see cref="RegisterAssembly"/> call), on the
+    /// registering thread. Validation results depend on the definitions: <c>GraphDocument</c>
+    /// listens to revalidate. Every handler runs even when one throws; the exceptions are then
+    /// rethrown together as an <see cref="AggregateException"/> (the definitions stay registered).
+    /// </summary>
+    public event EventHandler? DefinitionsChanged;
+
     /// <summary>Definitions sorted by type id.</summary>
     public IReadOnlyList<ICommandDefinition> Definitions
         => _definitions.Values.OrderBy(x => x.TypeId, StringComparer.Ordinal).ToList();
@@ -32,14 +40,8 @@ public sealed class CommandRegistry
     /// </summary>
     public void Register(ICommandDefinition definition)
     {
-        ArgumentNullException.ThrowIfNull(definition);
-        CheckDefinition(definition);
-        ICommandDefinition current = _definitions.GetOrAdd(definition.TypeId, definition);
-        if (!ReferenceEquals(current, definition) && current.GetType() != definition.GetType())
-        {
-            throw new InvalidOperationException(
-                $"Command type '{definition.TypeId}' is already registered by {current.GetType().FullName}.");
-        }
+        if (TryAdd(definition))
+            OnDefinitionsChanged();
     }
 
     /// <summary>
@@ -57,8 +59,17 @@ public sealed class CommandRegistry
                 && x.GetConstructor(Type.EmptyTypes) is not null)
             .OrderBy(x => x.FullName, StringComparer.Ordinal)
             .ToList();
-        foreach (Type type in types)
-            Register((ICommandDefinition)Activator.CreateInstance(type)!);
+        bool added = false;
+        try
+        {
+            foreach (Type type in types)
+                added |= TryAdd((ICommandDefinition)Activator.CreateInstance(type)!);
+        }
+        finally
+        {
+            if (added)
+                OnDefinitionsChanged();
+        }
         return types.Count;
     }
 
@@ -71,6 +82,42 @@ public sealed class CommandRegistry
             : throw new KeyNotFoundException($"Command type '{typeId}' is not registered.");
 
     public bool Contains(string typeId) => _definitions.ContainsKey(typeId);
+
+    // True when the definition was added; false when the same definition type was already there.
+    private bool TryAdd(ICommandDefinition definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        CheckDefinition(definition);
+        ICommandDefinition current = _definitions.GetOrAdd(definition.TypeId, definition);
+        if (ReferenceEquals(current, definition))
+            return true;
+        if (current.GetType() != definition.GetType())
+        {
+            throw new InvalidOperationException(
+                $"Command type '{definition.TypeId}' is already registered by {current.GetType().FullName}.");
+        }
+        return false;
+    }
+
+    private void OnDefinitionsChanged()
+    {
+        if (DefinitionsChanged is not { } handlers)
+            return;
+        List<Exception>? errors = null;
+        foreach (EventHandler handler in handlers.GetInvocationList().Cast<EventHandler>())
+        {
+            try
+            {
+                handler(this, EventArgs.Empty);
+            }
+            catch (Exception ex)
+            {
+                (errors ??= []).Add(ex);
+            }
+        }
+        if (errors is not null)
+            throw new AggregateException("A DefinitionsChanged handler failed.", errors);
+    }
 
     private static void CheckDefinition(ICommandDefinition definition)
     {

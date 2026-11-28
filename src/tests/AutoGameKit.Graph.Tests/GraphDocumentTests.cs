@@ -548,6 +548,40 @@ public class GraphDocumentTests
     }
 
     [Fact]
+    public void PluginRegisteredLater_DocumentRevalidates()
+    {
+        CommandRegistry registry = CommandRegistry.CreateDefault();
+        registry.Register(new FindImageTestCommand());
+        registry.Register(new TapTestCommand());
+        ProjectModel project = DailyGift().EditGraph(GiftModule, g => g
+            .RemoveEdges(x => x.From == "tap")
+            .AddNodes(Node("set", "vendor.late"))
+            .AddEdges(Edge("tap", BranchIds.Next, "set")));
+        using GraphDocument document = new(project, new GraphValidator(registry));
+        Assert.Contains(document.Current.Report.Issues, x => x.Code == IssueCode.UnknownCommandType);
+        int changes = 0;
+        document.Changed += (_, _) => changes++;
+
+        registry.Register(new ConfiguredTestCommand("vendor.late"));
+
+        Assert.DoesNotContain(document.Current.Report.Issues, x => x.Code == IssueCode.UnknownCommandType);
+        Assert.Equal(1, changes);
+    }
+
+    [Fact]
+    public void Dispose_StopsListeningToTheRegistry()
+    {
+        CommandRegistry registry = TestRegistry.Create();
+        GraphDocument document = new(DailyGift(), new GraphValidator(registry));
+        document.Dispose();
+        long revision = document.Current.Revision;
+
+        registry.Register(new ConfiguredTestCommand("vendor.after"));
+
+        Assert.Equal(revision, document.Current.Revision);
+    }
+
+    [Fact]
     public async Task Concurrent_EditorAndAgent_AllEditsApplied_ThenAllUndone()
     {
         GraphDocument document = CreateDocument(options: new GraphDocumentOptions { MaxUndoCount = 10_000 });

@@ -33,9 +33,13 @@ namespace AutoGameKit.Graph.Editing;
 /// order. A WPF handler should post to its dispatcher (<c>BeginInvoke</c>). A handler that throws
 /// does not fail the change: the exception goes to <see cref="HandlerFailed"/>.
 /// </para>
-/// <para>Ownership: the document holds no resource and does not own the folder or the validator.</para>
+/// <para>
+/// The document listens to <see cref="CommandRegistry.DefinitionsChanged"/> and revalidates when a
+/// plugin registers commands. Dispose it to stop listening; it holds no other resource and does not
+/// own the folder, the validator or the registry.
+/// </para>
 /// </summary>
-public sealed class GraphDocument
+public sealed class GraphDocument : IDisposable
 {
     private readonly GraphValidator _validator;
     private readonly TimeProvider _timeProvider;
@@ -69,6 +73,7 @@ public sealed class GraphDocument
             SavedProject = project,
             Folder = folder,
         };
+        Registry.DefinitionsChanged += OnDefinitionsChanged;
     }
 
     /// <summary>Opens a project folder, validating template paths against the files in it.</summary>
@@ -252,6 +257,9 @@ public sealed class GraphDocument
         }
     }
 
+    /// <summary>Stops listening to the registry. The document stays readable and editable.</summary>
+    public void Dispose() => Registry.DefinitionsChanged -= OnDefinitionsChanged;
+
     /// <summary>Saves to <see cref="Folder"/>.</summary>
     public void Save()
     {
@@ -278,6 +286,8 @@ public sealed class GraphDocument
             }
         }
     }
+
+    private void OnDefinitionsChanged(object? sender, EventArgs e) => Revalidate();
 
     private (ProjectSnapshot Snapshot, EditRecord Record) NextSnapshot(DocumentState state, ProjectModel project,
         ValidationReport report, EditAction action, IGraphEdit edit, EditAuthor author, DateTimeOffset now)

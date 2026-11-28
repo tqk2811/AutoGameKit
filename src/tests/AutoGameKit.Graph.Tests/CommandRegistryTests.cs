@@ -98,6 +98,35 @@ public class CommandRegistryTests
     }
 
     [Fact]
+    public void DefinitionsChanged_RaisedOncePerAddition_NotForRepeats()
+    {
+        CommandRegistry registry = CommandRegistry.CreateDefault();
+        int raised = 0;
+        registry.DefinitionsChanged += (_, _) => raised++;
+
+        registry.RegisterAssembly(typeof(FindImageTestCommand).Assembly);
+        registry.RegisterAssembly(typeof(FindImageTestCommand).Assembly);
+        registry.Register(new ConfiguredTestCommand("vendor.x"));
+        registry.Register(new ConfiguredTestCommand("vendor.x"));
+
+        Assert.Equal(2, raised);
+    }
+
+    [Fact]
+    public void DefinitionsChanged_ThrowingHandler_OthersStillRun_DefinitionKept()
+    {
+        CommandRegistry registry = new();
+        int later = 0;
+        registry.DefinitionsChanged += (_, _) => throw new InvalidOperationException("bad");
+        registry.DefinitionsChanged += (_, _) => later++;
+
+        Assert.Throws<AggregateException>(() => registry.Register(new ConfiguredTestCommand("vendor.y")));
+
+        Assert.Equal(1, later);
+        Assert.True(registry.Contains("vendor.y"));
+    }
+
+    [Fact]
     public void Registry_ConcurrentRegisterAndRead()
     {
         CommandRegistry registry = CommandRegistry.CreateDefault();

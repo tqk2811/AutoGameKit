@@ -306,6 +306,12 @@ public class StorageTests
     [InlineData("a:b", false)]
     [InlineData("CON", false)]
     [InlineData("nul.txt", false)]
+    [InlineData("COM\u00B9", false)]
+    [InlineData("lpt\u00B3.json", false)]
+    [InlineData("CONIN$", false)]
+    [InlineData("conout$", false)]
+    [InlineData(".hidden", false)]
+    [InlineData("COM10", true)]
     public void ModuleNames_IsValid(string name, bool expected) => Assert.Equal(expected, ModuleNames.IsValid(name));
 
     [Theory]
