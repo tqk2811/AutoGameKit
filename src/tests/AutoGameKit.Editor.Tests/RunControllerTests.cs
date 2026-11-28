@@ -140,6 +140,76 @@ public sealed class RunControllerTests
     }
 
     [Fact]
+    public async Task Start_WhenTheProjectIsReplacedMeanwhile_IsRefusedAndRunsNothing()
+    {
+        using EditorFixture fixture = new();
+        FakeDeviceProvider provider = new();
+        await using RunController runs = new(fixture.Session, () => new EditorSettings(), [provider]);
+        string other = Path.Combine(Path.GetTempPath(), "AutoGameKit.Editor.Tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            // The project is swapped between reading the document and taking the lock.
+            runs.BeforeStartLock = () => fixture.Session.Create(other, "Other");
+
+            InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => runs.StartAsync(FakeDeviceProvider.Device, cancellationToken: TestContext.Current.CancellationToken));
+
+            Assert.Contains("changed", ex.Message);
+            Assert.False(runs.IsRunning);
+            Assert.Null(provider.Opened);
+            // Not stuck: the next start (on the new project) works.
+            runs.BeforeStartLock = null;
+            await runs.StartAsync(FakeDeviceProvider.Device, cancellationToken: TestContext.Current.CancellationToken);
+            await runs.WaitAsync().WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            fixture.Session.Close();
+            try
+            {
+                Directory.Delete(other, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Start_AfterDispose_ThrowsObjectDisposed()
+    {
+        using EditorFixture fixture = new();
+        FakeDeviceProvider provider = new();
+        RunController runs = new(fixture.Session, () => new EditorSettings(), [provider]);
+        await runs.DisposeAsync();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => runs.StartAsync(FakeDeviceProvider.Device, cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.False(runs.IsRunning);
+        Assert.Empty(runs.Log);
+        Assert.Null(provider.Opened);
+    }
+
+    [Fact]
+    public async Task Start_DenyReasonIsCheckedUnderTheStartLock()
+    {
+        using EditorFixture fixture = new();
+        FakeDeviceProvider provider = new();
+        await using RunController runs = new(fixture.Session, () => new EditorSettings(), [provider]);
+        bool allowed = true;
+        // Allowed when first asked by the caller, no longer by the time the start decides.
+        runs.BeforeStartLock = () => allowed = false;
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => runs.StartAsync(FakeDeviceProvider.Device, null, TestContext.Current.CancellationToken, () => allowed ? null : "not allowed any more"));
+
+        Assert.Equal("not allowed any more", ex.Message);
+        Assert.False(runs.IsRunning);
+        Assert.Null(provider.Opened);
+    }
+
+    [Fact]
     public void ModuleAsEntry_IsAValidProjectGraph()
     {
         ProjectModel project = EditorSession.CreateProject("p").WithModule(ModuleModel.Create("Login") with

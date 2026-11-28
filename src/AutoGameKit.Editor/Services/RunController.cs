@@ -45,6 +45,10 @@ public sealed class RunController : IAsyncDisposable
     private string? _selectedDeviceKey;
     private GraphDocument? _runDocument;
     private RunSession? _lastSession;
+    private bool _disposed;
+
+    /// <summary>Test hook: runs in <see cref="StartAsync"/> between reading the document and taking the lock.</summary>
+    internal Action? BeforeStartLock { get; set; }
 
     /// <param name="providers">Device providers (Android, Windows); the manager built on them is owned.</param>
     public RunController(EditorSession session, Func<EditorSettings> settings, IEnumerable<IDeviceProvider> providers,
@@ -106,8 +110,13 @@ public sealed class RunController : IAsyncDisposable
     /// <summary>
     /// Starts a run on <paramref name="device"/>; returns once it started (the run goes on in the background).
     /// <paramref name="module"/> set = run only that module (through a temporary project graph calling it).
+    /// <paramref name="denyReason"/> is asked again under the lock that decides the start (a check made earlier could
+    /// be outdated by then): non-null = the start is refused with that reason.
     /// </summary>
-    public async Task StartAsync(DeviceInfo device, string? module = null, CancellationToken cancellationToken = default)
+    /// <exception cref="ObjectDisposedException">The controller was disposed.</exception>
+    /// <exception cref="InvalidOperationException">A run is in progress, the project changed meanwhile, or <paramref name="denyReason"/> refused.</exception>
+    public async Task StartAsync(DeviceInfo device, string? module = null, CancellationToken cancellationToken = default,
+        Func<string?>? denyReason = null)
     {
         ArgumentNullException.ThrowIfNull(device);
         GraphDocument document = _session.RequireDocument();
@@ -119,6 +128,7 @@ public sealed class RunController : IAsyncDisposable
             snapshot = snapshot with { Project = WithModuleAsEntry(snapshot.Project, module) };
         }
         string? directory = document.Folder?.RootPath;
+        BeforeStartLock?.Invoke();
 
         CancellationTokenSource cts;
         // Stands for the run while it starts (a second start is refused, WaitAsync waits on it); completed when the
@@ -126,8 +136,14 @@ public sealed class RunController : IAsyncDisposable
         TaskCompletionSource starting = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_run is { IsCompleted: false })
                 throw new InvalidOperationException("A run is already in progress.");
+            if (denyReason?.Invoke() is { } denied)
+                throw new InvalidOperationException(denied);
+            // The project may have been closed or replaced since RequireDocument: never run on a document that is gone.
+            if (!ReferenceEquals(document, _session.Document))
+                throw new InvalidOperationException("The project changed while the run was starting.");
             cts = _cts = new CancellationTokenSource();
             _run = starting.Task;
             _runDocument = document;
@@ -233,6 +249,8 @@ public sealed class RunController : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        lock (_sync)
+            _disposed = true;
         _session.DocumentReplaced -= OnDocumentReplaced;
         Stop();
         Task run = WaitAsync();
